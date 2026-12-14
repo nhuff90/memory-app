@@ -64,6 +64,17 @@ export type RecipeState =
   | { status: "ready"; card: RecipeCard }
   | { status: "failed"; reason: RecipeFailureReason };
 
+/**
+ * What `GET` and `POST /api/memories/:id/recipe` answer: the memory's recipe card state, read together with the
+ * memory's saved `updatedAt`. Send that `updatedAt` back as `expectedUpdatedAt` to ask for a card of exactly that
+ * saved version of the note.
+ */
+export interface RecipeResponse {
+  memoryId: number;
+  updatedAt: number;
+  state: RecipeState;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const prototype = Object.getPrototypeOf(value) as unknown;
