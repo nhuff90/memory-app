@@ -8,8 +8,10 @@ import {
   type RecipeResponse,
   type RecipeState,
 } from "../../../shared/recipe";
+import { keywordsError, MAX_CUSTOM_KEYWORDS } from "../../../shared/keywords";
 import type { Memory } from "../../../shared/types";
 import { ApiError, formatRecipe, getRecipe } from "../api";
+import { applyKeywordInput, type PillInput } from "./keywords";
 
 /** How long to wait after a pending answer before reading the status again. */
 export const RECIPE_REFRESH_INTERVAL_MS = 3_000;
@@ -732,4 +734,115 @@ export function isIngredientChecked(checks: IngredientChecks, key: string, index
 export function toggleIngredient(checks: IngredientChecks, key: string, index: number): IngredientChecks {
   const current = checks.key === key ? checks.checked : [];
   return { key, checked: current.includes(index) ? current.filter((entry) => entry !== index) : [...current, index] };
+}
+
+/** The display spelling "+ Recipe" adds: one ordinary custom keyword, like any typed one. */
+export const RECIPE_KEYWORD = "Recipe";
+
+/**
+ * What Remember says about the Recipe keyword, in this app's own words. Nothing promises a ready card: a save may
+ * still be waiting on this phone, and the card is only made once the note has reached Recall.
+ */
+export const RECIPE_CAPTURE_TEXT = {
+  text: "Recipe asks Claude for one more pass over this note's text: after the note syncs, Claude formats a copy as a recipe card. Your original note stays as you wrote it.",
+  needsText: "Recipe cards are made from saved note text, so a photo alone isn't formatted. Add the recipe's text to the note to format it.",
+} as const;
+
+export interface RecipeCaptureInput {
+  /** The `/api/me` response, or null when it couldn't be read. */
+  me: unknown;
+  /** The note text in the form. */
+  body: string;
+  /** The form has a photo, or one being prepared. */
+  hasPhotos: boolean;
+  /** The keyword pills and the unfinished keyword text, exactly as in the form. */
+  pills: PillInput;
+  /** A save is uploading. */
+  saving: boolean;
+}
+
+export interface RecipeCaptureModel {
+  /**
+   * The keywords Save would commit now: the pills plus valid unfinished text. While that text is invalid Save is
+   * blocked, so only the pills count until it is fixed.
+   */
+  keywords: string[];
+  /** The pills after "+ Recipe" (the unfinished text kept as it is), or null when the quick action isn't offered. */
+  quickAdd: PillInput | null;
+  /** What to say under Keywords, or null. */
+  hint: string | null;
+}
+
+/**
+ * Remember's Recipe quick action and explanation. Both need a server that advertises recipe-v1 with Claude on;
+ * otherwise Recipe is an ordinary keyword and nothing is said about formatting.
+ *
+ * "+ Recipe" is offered for a draft with note text when Recipe isn't already among the keywords Save would commit
+ * (any spelling, typed or selected), the unfinished keyword text is valid, there is room for one more keyword, and no
+ * save is uploading. It only appends a pill: unfinished text stays in the input, no keyword is displaced, and the
+ * result still passes the shared keyword rules. It never sends anything.
+ *
+ * The hint appears while those committed keywords include Recipe: for a note with text it explains the extra Claude
+ * pass; for a photo with no text, that formatting needs note text.
+ */
+export function recipeCaptureModel({ me, body, hasPhotos, pills, saving }: RecipeCaptureInput): RecipeCaptureModel {
+  // Exactly what Save does first. A failure keeps the text in `input`, and Save stops there.
+  const committed = applyKeywordInput(pills.keywords, pills.input, true);
+  const keywords = committed.keywords;
+  const unfinishedValid = committed.input === "";
+  const tagged = hasRecipeKeyword(keywords);
+  const formats = supportsRecipes(me) && aiEnabled(me);
+  const text = typeof body === "string" && body.trim() !== "";
+
+  let hint: string | null = null;
+  if (formats && tagged) hint = text ? RECIPE_CAPTURE_TEXT.text : hasPhotos ? RECIPE_CAPTURE_TEXT.needsText : null;
+
+  let quickAdd: PillInput | null = null;
+  if (formats && text && !saving && unfinishedValid && !tagged && keywords.length < MAX_CUSTOM_KEYWORDS) {
+    const next: PillInput = { keywords: [...pills.keywords, RECIPE_KEYWORD], input: pills.input };
+    // The whole form as Save would see it must still follow the shared rules, so nothing is dropped or blocked.
+    if (keywordsError([...next.keywords, ...next.input.split(",")]) === null) quickAdd = next;
+  }
+  return { keywords, quickAdd, hint };
+}
+
+/** What the Claude section of Settings says is sent, in this app's own words. */
+export const CLAUDE_SETTINGS_TEXT = {
+  uses: "Ask and auto-tagging use",
+  usesWithRecipes: "Ask, auto-tagging and recipe cards use",
+  ask: "A question sends Claude up to 50 of your notes, the best matches first.",
+  tagging: "Each new note is sent once to be tagged.",
+  taggingAndRecipes:
+    "Each new note is sent to be tagged. A new note saved with the Recipe keyword is sent one more time, text only, so Claude can format a copy as a recipe card. Your note stays as you wrote it.",
+  earlierRecipes:
+    "Notes you saved before aren’t formatted automatically. To format one, open it, add the Recipe keyword, save, then choose Format recipe. Each Format recipe or Try again sends its text once more.",
+} as const;
+
+export interface ClaudeSettingsCopy {
+  /** Precedes the model name: "… use {model}." */
+  uses: string;
+  /** Paragraphs saying what is sent to Claude. */
+  sending: string[];
+}
+
+/**
+ * The Claude section's explanation while Claude is on. A server with recipe-v1 also explains the extra text-only
+ * call for notes saved with Recipe, how to format an earlier note, and that earlier notes aren't formatted by
+ * themselves. Older servers keep the original copy.
+ */
+export function claudeSettingsCopy(me: unknown): ClaudeSettingsCopy {
+  const text = CLAUDE_SETTINGS_TEXT;
+  if (!supportsRecipes(me)) return { uses: text.uses, sending: [`${text.ask} ${text.tagging}`] };
+  return { uses: text.usesWithRecipes, sending: [`${text.ask} ${text.taggingAndRecipes}`, text.earlierRecipes] };
+}
+
+/**
+ * The usage line's count of `enrich` calls. Recipe formatting is recorded under the same kind as tagging, so on a
+ * server with recipe-v1 the count is of note processing calls, not of notes tagged. The count itself is unchanged.
+ */
+export function enrichmentUsagePart(count: number, me: unknown): string {
+  const [one, many] = supportsRecipes(me)
+    ? (["note processing call", "note processing calls"] as const)
+    : (["note tagged", "notes tagged"] as const);
+  return `${count.toLocaleString()} ${count === 1 ? one : many}`;
 }

@@ -1,16 +1,24 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MAX_CUSTOM_KEYWORDS } from "../../../shared/keywords";
 import type { RecipeCard, RecipeState } from "../../../shared/recipe";
 import { ApiError, formatRecipe, getRecipe, onUnauthorized } from "../api";
+import { applyKeywordInput, type PillInput } from "./keywords";
 import {
   canFormatRecipe,
+  CLAUDE_SETTINGS_TEXT,
+  claudeSettingsCopy,
+  enrichmentUsagePart,
   initialRecipeView,
   isIngredientChecked,
   MAX_AUTOMATIC_RECIPE_REFRESHES,
   NO_INGREDIENT_CHECKS,
   parseFormatReply,
   parseRecipeResponse,
+  RECIPE_CAPTURE_TEXT,
+  RECIPE_KEYWORD,
   RECIPE_PANEL_TEXT,
   RECIPE_REFRESH_INTERVAL_MS,
+  recipeCaptureModel,
   recipeCardKey,
   RecipeController,
   recipeDetails,
@@ -21,6 +29,7 @@ import {
   recipePanelVisible,
   supportsRecipes,
   toggleIngredient,
+  type RecipeCaptureInput,
   type RecipeContext,
   type RecipeFormatInput,
   type RecipePanelInput,
@@ -1195,5 +1204,174 @@ describe("ingredient checks", () => {
       expect(toggleIngredient(ticked, other, 0)).toEqual({ key: other, checked: [0] });
     }
     expect(recipeCardKey(MEMORY_ID, SAVED_AT, { ...twice })).toBe(key);
+  });
+});
+
+describe("recipeCaptureModel", () => {
+  const BODY = "Pancakes\n1½ cups flour\n2 eggs\nWhisk everything together and cook on a hot griddle.";
+  const pills = (keywords: string[], input = ""): PillInput => ({ keywords, input });
+  const capture = (overrides: Partial<RecipeCaptureInput> = {}) =>
+    recipeCaptureModel({ me: ME, body: BODY, hasPhotos: false, pills: pills([]), saving: false, ...overrides });
+  /** What Save commits: valid unfinished text is added; while that text is invalid Save stops (null). */
+  const saveCommits = (value: PillInput): string[] | null => {
+    const committed = applyKeywordInput(value.keywords, value.input, true);
+    return committed.input ? null : committed.keywords;
+  };
+  const many = (count: number) => Array.from({ length: count }, (_, index) => `Keyword ${index + 1}`);
+  const LONG = "x".repeat(41);
+
+  it("offers + Recipe for a note with text, adding one ordinary Recipe pill and nothing else", () => {
+    expect(RECIPE_KEYWORD).toBe("Recipe");
+    expect(capture()).toEqual({ keywords: [], quickAdd: pills(["Recipe"]), hint: null });
+    const next = capture({ pills: pills(["Breakfast", "Family"]) }).quickAdd!;
+    expect(next).toEqual(pills(["Breakfast", "Family", "Recipe"]));
+    expect(saveCommits(next)).toEqual(["Breakfast", "Family", "Recipe"]);
+    // Once added, the quick action is gone and the explanation shows.
+    expect(capture({ pills: next })).toEqual({ keywords: ["Breakfast", "Family", "Recipe"], quickAdd: null, hint: RECIPE_CAPTURE_TEXT.text });
+  });
+
+  it("never sends a request", async () => {
+    const server = fakeFetch(() => json(200, reply(IDLE)));
+    const added = capture({ pills: pills(["Breakfast"]) }).quickAdd!;
+    capture({ pills: added });
+    capture({ pills: pills(["Breakfast"]) });
+    await settle();
+    expect(server.calls).toHaveLength(0);
+  });
+
+  it("doesn't duplicate Recipe selected in any spelling; other keywords containing the word don't count", () => {
+    for (const keyword of ["Recipe", "recipe", "RECIPE", " Recipe "]) {
+      expect(capture({ pills: pills(["Dinner", keyword]) })).toMatchObject({ quickAdd: null, hint: RECIPE_CAPTURE_TEXT.text });
+    }
+    for (const keyword of ["recipes", "family recipe", "#recipe", "Recipe card"]) {
+      expect(capture({ pills: pills([keyword]) })).toMatchObject({ quickAdd: pills([keyword, "Recipe"]), hint: null });
+    }
+  });
+
+  it("counts valid unfinished text the way Save does, and keeps it as typed when adding Recipe", () => {
+    // Typed but not added yet: Save would commit it, so it already counts.
+    for (const input of ["recipe", "Recipe", " RECIPE"]) {
+      expect(capture({ pills: pills(["Dinner"], input) })).toEqual({ keywords: ["Dinner", input.trim()], quickAdd: null, hint: RECIPE_CAPTURE_TEXT.text });
+    }
+    // Other unfinished text stays exactly as typed; Recipe is appended to the pills and Save commits both.
+    for (const input of ["Dinn", "rec", "Weeknight ", "  "]) {
+      const next = capture({ pills: pills(["Breakfast"], input) }).quickAdd!;
+      expect(next).toEqual(pills(["Breakfast", "Recipe"], input));
+      expect(saveCommits(next)).toEqual(["Breakfast", "Recipe", ...(input.trim() ? [input.trim()] : [])]);
+    }
+  });
+
+  it("reads pasted lists with the shared rules", () => {
+    // Pasting splits the complete parts into pills, as the Keywords control does.
+    const pasted = applyKeywordInput(["Breakfast"], "Dinner, recipe, Weeknight");
+    expect(pasted).toEqual(pills(["Breakfast", "Dinner", "recipe"], "Weeknight"));
+    expect(capture({ pills: pasted })).toMatchObject({ quickAdd: null, hint: RECIPE_CAPTURE_TEXT.text });
+    // A paste that would break the limit stays in the input, so Save is blocked and nothing in it counts yet.
+    const blocked = applyKeywordInput(many(9), "Recipe, Dinner, Lunch");
+    expect(blocked).toEqual(pills(many(9), "Recipe, Dinner, Lunch"));
+    expect(capture({ pills: blocked })).toEqual({ keywords: many(9), quickAdd: null, hint: null });
+  });
+
+  it("suppresses the quick action while the unfinished text is invalid, and never touches that text", () => {
+    expect(capture({ pills: pills(["Breakfast"], LONG) })).toEqual({ keywords: ["Breakfast"], quickAdd: null, hint: null });
+    // A Recipe pill already selected still explains itself.
+    expect(capture({ pills: pills(["Recipe"], LONG) })).toEqual({ keywords: ["Recipe"], quickAdd: null, hint: RECIPE_CAPTURE_TEXT.text });
+    // Recipe typed beside invalid text isn't counted: Save won't commit it until the text is fixed.
+    expect(capture({ pills: pills([], `Recipe, ${LONG}`) })).toEqual({ keywords: [], quickAdd: null, hint: null });
+  });
+
+  it("never displaces a keyword at the ten-keyword limit", () => {
+    expect(MAX_CUSTOM_KEYWORDS).toBe(10);
+    expect(capture({ pills: pills(many(10)) })).toMatchObject({ quickAdd: null, hint: null });
+    // Nine pills and a valid unfinished keyword already make ten when saved.
+    expect(capture({ pills: pills(many(9), "Dinner") })).toMatchObject({ keywords: [...many(9), "Dinner"], quickAdd: null });
+    // Nine pills and nothing typed: Recipe is the tenth.
+    const next = capture({ pills: pills(many(9)) }).quickAdd!;
+    expect(next).toEqual(pills([...many(9), "Recipe"]));
+    expect(saveCommits(next)).toHaveLength(10);
+    expect(capture({ pills: next })).toMatchObject({ quickAdd: null, hint: RECIPE_CAPTURE_TEXT.text });
+    // A restored draft that already breaks the rules is left alone.
+    expect(capture({ pills: pills([...many(8), LONG]) }).quickAdd).toBeNull();
+    expect(capture({ pills: pills(many(11)) }).quickAdd).toBeNull();
+  });
+
+  it("drops the explanation when the Recipe pill is removed the normal way", () => {
+    const added = capture({ pills: pills(["Breakfast"]) }).quickAdd!;
+    const removed = pills(added.keywords.filter((keyword) => keyword !== RECIPE_KEYWORD), added.input);
+    expect(capture({ pills: removed })).toEqual({ keywords: ["Breakfast"], quickAdd: pills(["Breakfast", "Recipe"]), hint: null });
+  });
+
+  it("needs note text: no quick action without it, and a photo alone is explained", () => {
+    for (const body of ["", "   ", "\n\t"]) {
+      expect(capture({ body })).toEqual({ keywords: [], quickAdd: null, hint: null });
+      expect(capture({ body, hasPhotos: true })).toEqual({ keywords: [], quickAdd: null, hint: null });
+      expect(capture({ body, hasPhotos: true, pills: pills(["Recipe"]) })).toMatchObject({ quickAdd: null, hint: RECIPE_CAPTURE_TEXT.needsText });
+      expect(capture({ body, hasPhotos: true, pills: pills([], "recipe") }).hint).toBe(RECIPE_CAPTURE_TEXT.needsText);
+      // Nothing to save at all, so nothing to explain.
+      expect(capture({ body, pills: pills(["Recipe"]) }).hint).toBeNull();
+    }
+    // With text, photos change nothing.
+    expect(capture({ hasPhotos: true, pills: pills(["Recipe"]) }).hint).toBe(RECIPE_CAPTURE_TEXT.text);
+  });
+
+  it("leaves Recipe an ordinary keyword with Claude off: no quick action and no formatting claim", () => {
+    for (const aiEnabled of [false, undefined, null, "true", 1]) {
+      const me = { ...ME, aiEnabled };
+      expect(capture({ me })).toEqual({ keywords: [], quickAdd: null, hint: null });
+      expect(capture({ me, pills: pills(["Recipe"]) })).toEqual({ keywords: ["Recipe"], quickAdd: null, hint: null });
+      expect(capture({ me, body: "", hasPhotos: true, pills: pills(["Recipe"]) }).hint).toBeNull();
+    }
+  });
+
+  it("keeps the ordinary keyword experience on an older server or without a session", () => {
+    for (const me of [LEGACY_ME, null, undefined, { ...ME, capabilities: "recipe-v1" }, ...MALFORMED_CAPABILITY_MES]) {
+      expect(capture({ me })).toEqual({ keywords: [], quickAdd: null, hint: null });
+      expect(capture({ me, pills: pills(["Recipe"], "Dinner") })).toEqual({ keywords: ["Recipe", "Dinner"], quickAdd: null, hint: null });
+    }
+  });
+
+  it("isn't offered while a save is uploading; a selected Recipe still explains itself", () => {
+    expect(capture({ saving: true }).quickAdd).toBeNull();
+    expect(capture({ saving: true, pills: pills(["Recipe"]) }).hint).toBe(RECIPE_CAPTURE_TEXT.text);
+  });
+
+  it("explains the extra Claude pass and keeps the original, without promising a ready card", () => {
+    expect(RECIPE_CAPTURE_TEXT.text).toMatch(/Claude for one more pass/);
+    expect(RECIPE_CAPTURE_TEXT.text).toMatch(/after the note syncs/);
+    expect(RECIPE_CAPTURE_TEXT.text).toMatch(/original note stays/);
+    expect(RECIPE_CAPTURE_TEXT.needsText).toMatch(/saved note text/);
+    for (const text of Object.values(RECIPE_CAPTURE_TEXT)) expect(text).not.toMatch(/\bready\b|\bnow\b|automatic/i);
+  });
+});
+
+describe("Claude settings copy", () => {
+  const ORIGINAL = "A question sends Claude up to 50 of your notes, the best matches first. Each new note is sent once to be tagged.";
+
+  it("keeps the original copy on an older server", () => {
+    for (const me of [LEGACY_ME, null, { ...ME, capabilities: ["photo-text"] }, ...MALFORMED_CAPABILITY_MES]) {
+      expect(claudeSettingsCopy(me)).toEqual({ uses: "Ask and auto-tagging use", sending: [ORIGINAL] });
+    }
+  });
+
+  it("on a recipe-v1 server explains the extra text-only call, earlier notes and that they aren't backfilled", () => {
+    const copy = claudeSettingsCopy(ME);
+    expect(copy.uses).toBe("Ask, auto-tagging and recipe cards use");
+    expect(copy.sending).toEqual([`${CLAUDE_SETTINGS_TEXT.ask} ${CLAUDE_SETTINGS_TEXT.taggingAndRecipes}`, CLAUDE_SETTINGS_TEXT.earlierRecipes]);
+    const all = copy.sending.join(" ");
+    expect(all.startsWith(CLAUDE_SETTINGS_TEXT.ask)).toBe(true);
+    expect(all).not.toMatch(/sent once to be tagged/);
+    expect(all).toMatch(/Recipe keyword is sent one more time, text only/);
+    expect(all).toMatch(/aren’t formatted automatically/);
+    expect(all).toMatch(/open it, add the Recipe keyword, save, then choose Format recipe/);
+  });
+
+  it("labels the shared enrich count as note processing calls on a recipe-v1 server, keeping the count", () => {
+    expect(enrichmentUsagePart(1, ME)).toBe("1 note processing call");
+    expect(enrichmentUsagePart(0, ME)).toBe("0 note processing calls");
+    expect(enrichmentUsagePart(7, ME)).toBe("7 note processing calls");
+    expect(enrichmentUsagePart(7, ME_AI_OFF)).toBe("7 note processing calls");
+    expect(enrichmentUsagePart(1, LEGACY_ME)).toBe("1 note tagged");
+    expect(enrichmentUsagePart(7, LEGACY_ME)).toBe("7 notes tagged");
+    expect(enrichmentUsagePart(7, null)).toBe("7 notes tagged");
   });
 });

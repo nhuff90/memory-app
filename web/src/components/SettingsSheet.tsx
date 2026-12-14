@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { KeywordRenameResult, KeywordUsage, MeResponse, UsageSummary } from "../../../shared/types";
 import { browserTimeZone, errorMessage, getMe, getUsage, logout, readSavedPhotoText, updateSettings } from "../api";
 import { photoTextStatus } from "../lib/photoText";
+import { claudeSettingsCopy, enrichmentUsagePart } from "../lib/recipe";
 import { KeywordManager } from "./KeywordManager";
 import { Sheet } from "./Sheet";
 import { HomeScreenWidgetSetup, ShortcutsSetup } from "./ShortcutsSetup";
@@ -43,9 +44,10 @@ function formatCost(usd: number | null): string {
   return `about $${usd.toFixed(2)}`;
 }
 
-function UsageLine({ usage }: { usage: UsageSummary }) {
+function UsageLine({ usage, me }: { usage: UsageSummary; me: MeResponse }) {
   const month = new Date(`${usage.month}-15T12:00:00`).toLocaleDateString(undefined, { month: "long" });
-  const parts = [plural(usage.asks, "question", "questions"), plural(usage.enrichments, "note tagged", "notes tagged")];
+  // Recipe formatting shares the tagging counter, so a recipe-v1 server labels it as note processing calls.
+  const parts = [plural(usage.asks, "question", "questions"), enrichmentUsagePart(usage.enrichments, me)];
   if (usage.captions > 0) parts.push(plural(usage.captions, "photo described", "photos described"));
   return (
     <p className="mt-1 text-sm leading-relaxed text-stone-500 dark:text-stone-400">
@@ -117,6 +119,7 @@ export function SettingsSheet({
 
   const photoText = photoTextStatus(me);
   const readingSaved = photoText?.reading === true;
+  const claudeCopy = claudeSettingsCopy(me);
 
   useEffect(() => {
     getMe()
@@ -204,13 +207,14 @@ export function SettingsSheet({
           {me.aiEnabled ? (
             <>
               <p className="text-[15px]">
-                Ask and auto-tagging use <span className="font-medium">{me.model}</span>.
+                {claudeCopy.uses} <span className="font-medium">{me.model}</span>.
               </p>
-              {usage && <UsageLine usage={usage} />}
-              <p className="mt-2 text-sm leading-relaxed text-stone-500 dark:text-stone-400">
-                A question sends Claude up to 50 of your notes, the best matches first. Each new note is sent once to
-                be tagged.
-              </p>
+              {usage && <UsageLine usage={usage} me={me} />}
+              {claudeCopy.sending.map((paragraph) => (
+                <p key={paragraph} className="mt-2 text-sm leading-relaxed text-stone-500 dark:text-stone-400">
+                  {paragraph}
+                </p>
+              ))}
               <div className="mt-4 flex items-start justify-between gap-4">
                 <div>
                   <p id="captions-label" className="text-[15px] font-medium">
