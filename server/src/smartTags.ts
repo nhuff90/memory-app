@@ -98,6 +98,14 @@ function ineligibility(
   return null;
 }
 
+/**
+ * Whether the row's memory (`source`) is still eligible and still has the note the row was requested for.
+ * `outdatedAllowed` lets a memory marked outdated count, for reading a finished card only.
+ */
+function isCurrentFor(row: JobRow, source: SourceRow | undefined, options: { outdatedAllowed?: boolean } = {}): boolean {
+  return ineligibility(source, options) === null && sourceDigest(source!.body) === row.source_digest;
+}
+
 function parseJson(text: string | null): unknown {
   if (text === null) return undefined;
   try {
@@ -202,6 +210,32 @@ export class SmartTagStore {
     const state = storedRecipeState(row);
     if (!this.isCurrent(row, { outdatedAllowed: state.status === "ready" })) return idle();
     return state;
+  }
+
+  /**
+   * Every recipe card `recipeState` would show as `ready`, by memory ID, read in one query rather than one per
+   * memory. Only ready rows of this app's format version count, and each passes the same checks as `recipeState`: the
+   * memory still carries the Recipe keyword, has saved text and has the note the card was made from (a memory marked
+   * outdated keeps its card), and the stored card validates. Pending, failed, stale, unknown-version and malformed rows
+   * are left out. Run it in the transaction that reads the memories for a consistent snapshot. Never writes.
+   */
+  readyRecipeCards(): Map<number, RecipeCard> {
+    const rows = this.db
+      .prepare(
+        `SELECT j.*, m.body, m.archived_at,
+           EXISTS (SELECT 1 FROM memory_keywords k WHERE k.memory_id = m.id AND k.keyword = ?) AS tagged
+         FROM smart_tag_jobs j JOIN memories m ON m.id = j.memory_id
+         WHERE j.kind = 'recipe' AND j.format_version = ? AND j.state = 'ready'
+         ORDER BY j.memory_id`,
+      )
+      .all(KEYWORDS.recipe, RECIPE_FORMAT_VERSION) as (JobRow & SourceRow)[];
+    const cards = new Map<number, RecipeCard>();
+    for (const row of rows) {
+      if (!isCurrentFor(row, row, { outdatedAllowed: true })) continue;
+      const state = storedRecipeState(row);
+      if (state.status === "ready") cards.set(row.memory_id, state.card);
+    }
+    return cards;
   }
 
   /**
@@ -363,7 +397,6 @@ export class SmartTagStore {
    */
   private isCurrent(row: JobRow, options: { outdatedAllowed?: boolean } = {}): boolean {
     const kind = row.kind as SmartTagKind;
-    const source = this.source(row.memory_id, kind);
-    return ineligibility(source, options) === null && sourceDigest(source!.body) === row.source_digest;
+    return isCurrentFor(row, this.source(row.memory_id, kind), options);
   }
 }
