@@ -5,6 +5,7 @@ import {
   photoUrl,
   type Category,
   type KeywordUsage,
+  type MeResponse,
   type Memory,
   type Photo,
 } from "../../../shared/types";
@@ -14,10 +15,12 @@ import { useAutosize } from "../lib/hooks";
 import { preparePhoto } from "../lib/images";
 import { applyKeywordInput, pendingKeywordError, sameKeywordList, type PillInput } from "../lib/keywords";
 import { addTextToNote } from "../lib/photoText";
+import { recipePanelVisible } from "../lib/recipe";
 import { ArchiveIcon, CloseIcon, TrashIcon } from "./icons";
 import { KeywordPills } from "./KeywordPills";
 import { PhotoButton } from "./PhotoButton";
 import { PhotoViewer } from "./PhotoViewer";
+import { RecipePanel } from "./RecipePanel";
 import { Sheet } from "./Sheet";
 import { MemoryList } from "./MemoryCard";
 
@@ -145,6 +148,7 @@ export function MemorySheet({
   onBrowseKeyword,
   vocabulary,
   vocabularyError = null,
+  me = null,
 }: {
   memory: Memory;
   onClose: () => void;
@@ -155,6 +159,8 @@ export function MemorySheet({
   onBrowseKeyword: (keyword: string) => void;
   vocabulary: readonly KeywordUsage[];
   vocabularyError?: string | null;
+  /** The session's `/api/me` response, for server capabilities. Null while unknown (offline, or still loading). */
+  me?: MeResponse | null;
 }) {
   const [memory, setMemory] = useState(initial);
   const [body, setBody] = useState(initial.body);
@@ -170,6 +176,8 @@ export function MemorySheet({
     body.trim() !== memory.body || !sameKeywordList(pills.keywords, memory.customKeywords) || pills.input.trim() !== "";
   const keywordError = pendingKeywordError(pills.keywords, pills.input);
   const archived = memory.archivedAt !== null;
+  // Decided by the saved memory only: a Recipe pill in the draft shows nothing until it is saved.
+  const recipe = recipePanelVisible(me, memory);
 
   const [retry, setRetry] = useState(0);
   const relatedKey = JSON.stringify([memory.id, memory.body, memory.customKeywords, memory.photos, retry]);
@@ -203,6 +211,21 @@ export function MemorySheet({
     if (dirty && !window.confirm("Discard your changes?")) return;
     onClose();
   }, [busy, dirty, onClose]);
+
+  /** The recipe card's version conflict: close (discard-protected) and refresh the lists so the saved note can be reopened. */
+  const reopenSaved = () => {
+    if (busy || (dirty && !window.confirm("Discard your changes?"))) return;
+    onChanged(memory);
+    onClose();
+  };
+
+  /** Moves to the original note's editor without changing it. */
+  const editOriginal = () => {
+    const element = textarea.current;
+    if (!element) return;
+    element.scrollIntoView({ block: "center" });
+    element.focus({ preventScroll: true });
+  };
 
   async function run(kind: Exclude<Busy, null>, action: () => Promise<void>) {
     setBusy(kind);
@@ -296,9 +319,26 @@ export function MemorySheet({
         </p>
       )}
 
-      <label htmlFor="memory-body" className="sr-only">
-        Memory text
-      </label>
+      {recipe && (
+        <RecipePanel
+          me={me}
+          memory={memory}
+          dirty={dirty}
+          busy={busy !== null}
+          onEditOriginal={editOriginal}
+          onReopen={reopenSaved}
+        />
+      )}
+
+      {recipe ? (
+        <label htmlFor="memory-body" className="mt-4 block text-sm font-semibold text-stone-700 dark:text-stone-300">
+          Original recipe note
+        </label>
+      ) : (
+        <label htmlFor="memory-body" className="sr-only">
+          Memory text
+        </label>
+      )}
       <textarea
         id="memory-body"
         ref={textarea}
@@ -307,7 +347,7 @@ export function MemorySheet({
         onChange={(event) => setBody(event.target.value)}
         maxLength={10_000}
         placeholder="Add a note to this photo…"
-        className="mt-3 block w-full resize-none rounded-xl bg-stone-50 px-3 py-2.5 text-base leading-relaxed ring-1 ring-stone-200 outline-none focus:ring-2 focus:ring-indigo-500 dark:bg-stone-950 dark:ring-stone-800"
+        className={`${recipe ? "mt-1" : "mt-3"} block w-full resize-none rounded-xl bg-stone-50 px-3 py-2.5 text-base leading-relaxed ring-1 ring-stone-200 outline-none focus:ring-2 focus:ring-indigo-500 dark:bg-stone-950 dark:ring-stone-800`}
       />
       <div className="mt-4">
         <KeywordPills

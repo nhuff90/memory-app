@@ -3,6 +3,7 @@ import {
   parseRecipeState,
   RECIPE_CAPABILITY,
   RECIPE_FAILURE_REASONS,
+  type RecipeCard,
   type RecipeFailureReason,
   type RecipeResponse,
   type RecipeState,
@@ -527,4 +528,208 @@ export class RecipeController {
     this.view = { ...this.view, ...patch };
     for (const listener of this.listeners) listener(this.view);
   }
+}
+
+/** The view before the controller has opened any memory. */
+export function initialRecipeView(): RecipeView {
+  return freshView(null, null);
+}
+
+/**
+ * Whether the memory sheet shows the recipe section: the server advertises recipe-v1 and the saved custom keywords
+ * include exactly Recipe. The editor's draft never counts, and nothing is requested while this is false, so untagged
+ * memories and older servers cause no recipe requests at all.
+ */
+export function recipePanelVisible(me: unknown, memory: Pick<Memory, "customKeywords">): boolean {
+  return supportsRecipes(me) && Array.isArray(memory.customKeywords) && hasRecipeKeyword(memory.customKeywords);
+}
+
+/** Everything the recipe section says, in this app's own words. Server text is never shown. */
+export const RECIPE_PANEL_TEXT = {
+  checking: "Checking for a recipe card…",
+  starting: "Sending this note to be formatted…",
+  formatting: "Formatting this recipe…",
+  slow: "Still formatting. This is taking longer than usual, so it isn't checked automatically anymore.",
+  checkingAgain: "Checking again…",
+  pendingAiOff: "Formatting was requested, but it can't run while Claude is off on this server.",
+  ready: "Recipe card ready.",
+  intro: "Format recipe puts this note's ingredients and steps on an easy-to-follow card. Your note stays as it is.",
+  aiOff: "Formatting recipes is unavailable because Claude is off on this server.",
+  aiOffCard:
+    "Formatting recipes is unavailable because Claude is off on this server. Saving changes to the note's text removes this card.",
+  outdated: "This memory is marked outdated. Choose “Not outdated” to format the recipe.",
+  blank: "This note has no text to format yet. Type or paste the recipe into the note below, save it, then choose Format recipe.",
+  blankPhotoText:
+    "This note has no text to format yet. Use “Add to note” under the photo's text to put it in the note, save it, then choose Format recipe.",
+  saveFirst: "Save your changes first. Format recipe uses the saved note.",
+  savedCard: "This card shows the saved note, not your unsaved changes.",
+  correct: "Something wrong? Correct the original note below, save it, then choose Format recipe again.",
+  correctFailed: "To fix it, correct the original note below and save it, then try again.",
+} as const;
+
+export interface RecipePanelInput {
+  /** The `/api/me` response. */
+  me: unknown;
+  /** The saved memory on screen, never the editor's draft. */
+  memory: Pick<Memory, "id" | "updatedAt" | "body" | "customKeywords" | "archivedAt" | "photos">;
+  /** The recipe controller's view. */
+  view: RecipeView;
+  /** The editor has unsaved changes. */
+  dirty: boolean;
+  /** Another sheet action (saving, pinning, a photo…) is running. */
+  busy: boolean;
+}
+
+export interface RecipePanelModel {
+  /** The ready card for exactly the saved version on screen, or null. */
+  card: RecipeCard | null;
+  /** Progress or outcome for the polite status region. */
+  status: string | null;
+  /** Work is under way: show a progress indicator beside `status`. */
+  progress: boolean;
+  /** A failed card's safe reason, or why the last request failed. */
+  problem: string | null;
+  /** Why formatting isn't offered, and how to correct the original. */
+  hints: string[];
+  /** Format recipe or Try again: the only actions that send a POST. Null when not offered. */
+  format: { label: "Format recipe" | "Try again"; disabled: boolean } | null;
+  /** Check again: reads the status with a GET, never new work. Null when not offered. */
+  checkAgain: { disabled: boolean } | null;
+  /** The saved note changed elsewhere: offer to close it so the saved note can be reopened. */
+  reopen: boolean;
+  /** Offer a shortcut to the original note's editor. */
+  editOriginal: boolean;
+}
+
+/** What blocks Format recipe, as a hint; null when nothing needs saying. */
+function blockerHint(blocker: RecipeFormatBlocker | null, memory: RecipePanelInput["memory"]): string | null {
+  switch (blocker) {
+    case "ai_off":
+      return RECIPE_PANEL_TEXT.aiOff;
+    case "outdated":
+      return RECIPE_PANEL_TEXT.outdated;
+    case "empty_note": {
+      const photos = Array.isArray(memory.photos) ? memory.photos : [];
+      const photoText = photos.some((photo) => {
+        const text: unknown = (photo as { text?: unknown } | null)?.text;
+        return typeof text === "string" && text.trim() !== "";
+      });
+      return photoText ? RECIPE_PANEL_TEXT.blankPhotoText : RECIPE_PANEL_TEXT.blank;
+    }
+    case "unsaved_changes":
+      return RECIPE_PANEL_TEXT.saveFirst;
+    default:
+      return null;
+  }
+}
+
+/**
+ * What the recipe section shows for the saved memory on screen. Only Format recipe and Try again send a POST, and only
+ * when `recipeFormatBlocker` allows it; they are shown but disabled while the editor is dirty or anything is running.
+ * Check again only reads. Nothing the controller holds for another memory or saved version is shown.
+ */
+export function recipePanelModel({ me, memory, view, dirty, busy }: RecipePanelInput): RecipePanelModel {
+  const model: RecipePanelModel = {
+    card: null,
+    status: null,
+    progress: false,
+    problem: null,
+    hints: [],
+    format: null,
+    checkAgain: null,
+    reopen: false,
+    editOriginal: false,
+  };
+  // Until the controller has opened exactly this saved version, nothing it holds describes the note on screen.
+  if (view.memoryId !== memory.id || view.updatedAt !== memory.updatedAt) {
+    return { ...model, status: RECIPE_PANEL_TEXT.checking, progress: true };
+  }
+  const { state, error, activity } = view;
+  const ai = aiEnabled(me);
+  const archived = typeof memory.archivedAt === "number";
+  const blank = typeof memory.body !== "string" || !memory.body.trim();
+  const running = activity !== "none";
+  model.card = state !== null && state.status === "ready" ? state.card : null;
+  model.editOriginal = model.card !== null || (state !== null && state.status === "failed") || blank;
+
+  if (error) {
+    model.problem = error.message;
+    if (error.action === "read") model.checkAgain = { disabled: running };
+    model.reopen = error.action === "reopen";
+  } else if (!state) {
+    model.status = RECIPE_PANEL_TEXT.checking;
+    model.progress = true;
+  } else if (state.status === "pending") {
+    if (!ai) {
+      model.status = RECIPE_PANEL_TEXT.pendingAiOff;
+      model.checkAgain = { disabled: running };
+    } else if (view.refreshLimitReached || (!view.refreshScheduled && !running)) {
+      model.status = running ? RECIPE_PANEL_TEXT.checkingAgain : RECIPE_PANEL_TEXT.slow;
+      model.progress = running;
+      model.checkAgain = { disabled: running };
+    } else {
+      model.status = RECIPE_PANEL_TEXT.formatting;
+      model.progress = true;
+    }
+  } else if (state.status === "ready") {
+    model.status = RECIPE_PANEL_TEXT.ready;
+    if (!ai) model.hints.push(RECIPE_PANEL_TEXT.aiOffCard);
+    else if (!archived) model.hints.push(RECIPE_PANEL_TEXT.correct);
+  } else {
+    // Idle or failed: the only states that can be formatted.
+    if (state.status === "failed") model.problem = recipeFailureMessage(state.reason);
+    if (activity === "formatting") {
+      model.status = RECIPE_PANEL_TEXT.starting;
+      model.progress = true;
+    }
+    const blocker = recipeFormatBlocker({ me, memory, view, dirty });
+    if (blocker === null || blocker === "unsaved_changes" || blocker === "busy") {
+      model.format = { label: state.status === "failed" ? "Try again" : "Format recipe", disabled: blocker !== null || busy };
+    }
+    const hint = blockerHint(blocker, memory);
+    if (hint) model.hints.push(hint);
+    else if (blocker === null || blocker === "busy") {
+      model.hints.push(state.status === "failed" ? RECIPE_PANEL_TEXT.correctFailed : RECIPE_PANEL_TEXT.intro);
+    }
+  }
+  // A card on screen while editing describes what is saved, not the draft.
+  if (model.card && dirty) model.hints.unshift(RECIPE_PANEL_TEXT.savedCard);
+  return model;
+}
+
+/** The card's yield and times that the note gives, labelled, in a fixed order, exactly as written. */
+export function recipeDetails(card: RecipeCard): [label: string, value: string][] {
+  const details: [string, string][] = [
+    ["Yield", card.servings],
+    ["Prep time", card.prepTime],
+    ["Cook time", card.cookTime],
+  ];
+  return details.filter(([, value]) => value.trim() !== "");
+}
+
+/**
+ * Ticked ingredients: temporary screen state only, never saved, sent or written into the note. Positions, not text,
+ * identify them, so of two identical lines only the ticked one counts.
+ */
+export interface IngredientChecks {
+  /** The card the ticks belong to (`recipeCardKey`). Ticks for any other card don't count. */
+  key: string | null;
+  checked: readonly number[];
+}
+
+export const NO_INGREDIENT_CHECKS: IngredientChecks = { key: null, checked: [] };
+
+/** Identifies one card of one saved version of one memory. A new memory, saved version or card starts unticked. */
+export function recipeCardKey(memoryId: number, updatedAt: number, card: RecipeCard): string {
+  return JSON.stringify([memoryId, updatedAt, card]);
+}
+
+export function isIngredientChecked(checks: IngredientChecks, key: string, index: number): boolean {
+  return checks.key === key && checks.checked.includes(index);
+}
+
+/** Ticks or unticks one ingredient. Ticks left from another card are dropped first. */
+export function toggleIngredient(checks: IngredientChecks, key: string, index: number): IngredientChecks {
+  const current = checks.key === key ? checks.checked : [];
+  return { key, checked: current.includes(index) ? current.filter((entry) => entry !== index) : [...current, index] };
 }

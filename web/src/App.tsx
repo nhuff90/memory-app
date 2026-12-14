@@ -188,6 +188,7 @@ export default function App() {
           onBrowseKeyword={browseKeyword}
           vocabulary={vocabulary}
           vocabularyError={vocabularyError}
+          me={me}
           onDeleted={() => {
             setOpenMemory(null);
             changed();

@@ -1,19 +1,29 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { RecipeCard } from "../../../shared/recipe";
+import type { RecipeCard, RecipeState } from "../../../shared/recipe";
 import { ApiError, formatRecipe, getRecipe, onUnauthorized } from "../api";
 import {
   canFormatRecipe,
+  initialRecipeView,
+  isIngredientChecked,
   MAX_AUTOMATIC_RECIPE_REFRESHES,
+  NO_INGREDIENT_CHECKS,
   parseFormatReply,
   parseRecipeResponse,
+  RECIPE_PANEL_TEXT,
   RECIPE_REFRESH_INTERVAL_MS,
+  recipeCardKey,
   RecipeController,
+  recipeDetails,
   recipeError,
   recipeFailureMessage,
   recipeFormatBlocker,
+  recipePanelModel,
+  recipePanelVisible,
   supportsRecipes,
+  toggleIngredient,
   type RecipeContext,
   type RecipeFormatInput,
+  type RecipePanelInput,
   type RecipeScheduler,
   type RecipeView,
 } from "./recipe";
@@ -916,5 +926,274 @@ describe("RecipeController", () => {
     controller.dispose();
     expect(vi.getTimerCount()).toBe(0);
     expect(server.calls[1]!.init.signal?.aborted).toBe(true);
+  });
+});
+
+describe("recipePanelVisible", () => {
+  it("shows the recipe section only for a saved exact Recipe keyword on a server with recipe-v1", () => {
+    for (const keyword of ["Recipe", "recipe", "RECIPE", " Recipe "]) {
+      expect(recipePanelVisible(ME, { customKeywords: ["Dinner", keyword] })).toBe(true);
+    }
+    // Claude being off doesn't hide ready cards.
+    expect(recipePanelVisible(ME_AI_OFF, { customKeywords: ["Recipe"] })).toBe(true);
+    for (const customKeywords of [[], ["recipes"], ["family recipe"], ["#recipe"], ["Dinner"]]) {
+      expect(recipePanelVisible(ME, { customKeywords })).toBe(false);
+    }
+    expect(recipePanelVisible(ME, { customKeywords: undefined as unknown as string[] })).toBe(false);
+  });
+
+  it("hides it for older servers and malformed capabilities", () => {
+    for (const me of [null, undefined, LEGACY_ME, { ...ME, capabilities: "recipe-v1" }, ...MALFORMED_CAPABILITY_MES]) {
+      expect(recipePanelVisible(me, { customKeywords: ["Recipe"] })).toBe(false);
+    }
+  });
+});
+
+describe("recipePanelModel", () => {
+  const idle: RecipeState = { status: "idle" };
+  const pending: RecipeState = { status: "pending" };
+  const ready: RecipeState = { status: "ready", card };
+  const memory: RecipePanelInput["memory"] = {
+    id: MEMORY_ID,
+    updatedAt: SAVED_AT,
+    body: "Pancakes\n1½ cups flour\n2 eggs",
+    customKeywords: ["Breakfast", "Recipe"],
+    archivedAt: null,
+    photos: [],
+  };
+  const view = (patch: Partial<RecipeView> = {}): RecipeView => ({ ...initialRecipeView(), memoryId: MEMORY_ID, updatedAt: SAVED_AT, ...patch });
+  const model = (overrides: Partial<RecipePanelInput> = {}) =>
+    recipePanelModel({ me: ME, memory, view: view({ state: idle }), dirty: false, busy: false, ...overrides });
+  const photo = (text: string | null) => ({ id: 3, caption: "A recipe card", text, createdAt: 5 });
+
+  it("shows only progress until exactly this saved version has been read", () => {
+    const checking = {
+      card: null,
+      status: RECIPE_PANEL_TEXT.checking,
+      progress: true,
+      problem: null,
+      hints: [],
+      format: null,
+      checkAgain: null,
+      reopen: false,
+      editOriginal: false,
+    };
+    expect(model({ view: initialRecipeView() })).toEqual(checking);
+    // A card of another saved version or memory is never shown.
+    expect(model({ view: view({ state: ready, updatedAt: SAVED_AT - 1 }) })).toEqual(checking);
+    expect(model({ view: view({ state: ready, memoryId: 8 }) })).toEqual(checking);
+    expect(model({ view: view({ state: null, activity: "reading" }) })).toMatchObject({ status: RECIPE_PANEL_TEXT.checking, progress: true, format: null });
+  });
+
+  it("offers Format recipe for an eligible idle note", () => {
+    expect(model()).toEqual({
+      card: null,
+      status: null,
+      progress: false,
+      problem: null,
+      hints: [RECIPE_PANEL_TEXT.intro],
+      format: { label: "Format recipe", disabled: false },
+      checkAgain: null,
+      reopen: false,
+      editOriginal: false,
+    });
+  });
+
+  it("disables formatting while the editor is dirty or anything is running", () => {
+    expect(model({ dirty: true })).toMatchObject({ format: { label: "Format recipe", disabled: true }, hints: [RECIPE_PANEL_TEXT.saveFirst] });
+    expect(model({ busy: true })).toMatchObject({ format: { label: "Format recipe", disabled: true }, hints: [RECIPE_PANEL_TEXT.intro] });
+    expect(model({ view: view({ state: idle, activity: "formatting" }) })).toMatchObject({
+      format: { disabled: true },
+      status: RECIPE_PANEL_TEXT.starting,
+      progress: true,
+    });
+    expect(model({ view: view({ state: idle, activity: "reading" }) }).format).toEqual({ label: "Format recipe", disabled: true });
+  });
+
+  it("explains why formatting isn't offered with Claude off, on outdated memories and on notes without text", () => {
+    expect(model({ me: ME_AI_OFF })).toMatchObject({ format: null, hints: [RECIPE_PANEL_TEXT.aiOff], checkAgain: null });
+    expect(model({ memory: { ...memory, archivedAt: SAVED_AT } })).toMatchObject({ format: null, hints: [RECIPE_PANEL_TEXT.outdated] });
+    for (const body of ["", "  \n"]) {
+      expect(model({ memory: { ...memory, body } })).toMatchObject({ format: null, hints: [RECIPE_PANEL_TEXT.blank], editOriginal: true });
+      expect(model({ memory: { ...memory, body, photos: [photo(null)] } }).hints).toEqual([RECIPE_PANEL_TEXT.blank]);
+      expect(model({ memory: { ...memory, body, photos: [photo("  ")] } }).hints).toEqual([RECIPE_PANEL_TEXT.blank]);
+      // Photo-only notes point to the existing Add to note, even with unsaved changes in the editor.
+      for (const dirty of [false, true]) {
+        expect(model({ dirty, memory: { ...memory, body, photos: [photo(null), photo("1 cup flour\n2 eggs")] } })).toMatchObject({
+          format: null,
+          hints: [RECIPE_PANEL_TEXT.blankPhotoText],
+        });
+      }
+    }
+    for (const text of Object.values(RECIPE_PANEL_TEXT)) expect(text).not.toMatch(/automatic(ally)? (format|make|creat)/i);
+  });
+
+  it("shows pending progress, then Check again once automatic refreshes stop", () => {
+    expect(model({ view: view({ state: pending, refreshScheduled: true }) })).toMatchObject({
+      status: RECIPE_PANEL_TEXT.formatting,
+      progress: true,
+      checkAgain: null,
+      format: null,
+    });
+    expect(model({ view: view({ state: pending, activity: "reading", automaticRefreshes: 3 }) })).toMatchObject({
+      status: RECIPE_PANEL_TEXT.formatting,
+      checkAgain: null,
+    });
+    expect(model({ view: view({ state: pending, refreshLimitReached: true, automaticRefreshes: MAX_AUTOMATIC_RECIPE_REFRESHES }) })).toMatchObject({
+      status: RECIPE_PANEL_TEXT.slow,
+      progress: false,
+      checkAgain: { disabled: false },
+      format: null,
+    });
+    expect(model({ view: view({ state: pending, refreshLimitReached: true, activity: "reading" }) })).toMatchObject({
+      status: RECIPE_PANEL_TEXT.checkingAgain,
+      progress: true,
+      checkAgain: { disabled: true },
+    });
+    // With Claude off nothing refreshes by itself; the user can still read the status.
+    expect(model({ me: ME_AI_OFF, view: view({ state: pending }) })).toMatchObject({
+      status: RECIPE_PANEL_TEXT.pendingAiOff,
+      progress: false,
+      checkAgain: { disabled: false },
+      format: null,
+    });
+  });
+
+  it("shows a failed job's safe reason with Try again and how to correct the original", () => {
+    for (const reason of ["not_recipe", "invalid_reply", "unavailable"] as const) {
+      expect(model({ view: view({ state: { status: "failed", reason } }) })).toEqual({
+        card: null,
+        status: null,
+        progress: false,
+        problem: recipeFailureMessage(reason),
+        hints: [RECIPE_PANEL_TEXT.correctFailed],
+        format: { label: "Try again", disabled: false },
+        checkAgain: null,
+        reopen: false,
+        editOriginal: true,
+      });
+    }
+    const failedView = view({ state: { status: "failed", reason: "unavailable" } });
+    expect(model({ view: failedView, dirty: true })).toMatchObject({ format: { label: "Try again", disabled: true }, hints: [RECIPE_PANEL_TEXT.saveFirst] });
+    expect(model({ view: failedView, me: ME_AI_OFF })).toMatchObject({ format: null, hints: [RECIPE_PANEL_TEXT.aiOff] });
+    expect(model({ view: failedView, memory: { ...memory, archivedAt: SAVED_AT } })).toMatchObject({ format: null, hints: [RECIPE_PANEL_TEXT.outdated] });
+  });
+
+  it("shows a ready card for the saved version, marked as the saved note while editing", () => {
+    expect(model({ view: view({ state: ready }) })).toEqual({
+      card,
+      status: RECIPE_PANEL_TEXT.ready,
+      progress: false,
+      problem: null,
+      hints: [RECIPE_PANEL_TEXT.correct],
+      format: null,
+      checkAgain: null,
+      reopen: false,
+      editOriginal: true,
+    });
+    expect(model({ view: view({ state: ready }), dirty: true }).hints).toEqual([RECIPE_PANEL_TEXT.savedCard, RECIPE_PANEL_TEXT.correct]);
+    // Claude off keeps the card readable and promises nothing.
+    expect(model({ me: ME_AI_OFF, view: view({ state: ready }) })).toMatchObject({ card, format: null, hints: [RECIPE_PANEL_TEXT.aiOffCard] });
+    expect(model({ view: view({ state: ready }), memory: { ...memory, archivedAt: SAVED_AT } })).toMatchObject({ card, format: null, hints: [] });
+  });
+
+  it("offers another read after a failed request, never a format request", () => {
+    const unreachable = recipeError(new ApiError(0, "offline", "x"));
+    expect(model({ view: view({ state: null, error: unreachable }) })).toMatchObject({
+      problem: unreachable.message,
+      checkAgain: { disabled: false },
+      format: null,
+      reopen: false,
+    });
+    // A card already on screen stays readable while a refresh fails.
+    expect(model({ view: view({ state: ready, error: unreachable }) })).toMatchObject({ card, problem: unreachable.message, checkAgain: { disabled: false } });
+    expect(model({ view: view({ state: ready, error: unreachable }), dirty: true }).hints).toEqual([RECIPE_PANEL_TEXT.savedCard]);
+    for (const state of [idle, { status: "failed", reason: "unavailable" } as const]) {
+      expect(model({ view: view({ state, error: unreachable }) }).format).toBeNull();
+    }
+    expect(model({ view: view({ state: null, error: unreachable, activity: "reading" }) }).checkAgain).toEqual({ disabled: true });
+    const changed = recipeError(new ApiError(409, "changed", "x"));
+    expect(model({ view: view({ state: null, error: changed }) })).toMatchObject({ problem: changed.message, reopen: true, checkAgain: null, format: null });
+    const signedOut = recipeError(new ApiError(401, "unauthorized", "x"));
+    expect(model({ view: view({ state: null, error: signedOut }) })).toMatchObject({ reopen: false, checkAgain: null, format: null });
+  });
+
+  it("exposes Format recipe after a single read of a newly tagged note and sends one POST however often it is clicked", async () => {
+    const { server, controller } = setup(script(() => json(200, reply(IDLE)), () => json(202, reply(PENDING))));
+    await controller.open(context());
+    await settle();
+    expect(server.methods()).toEqual(["GET"]);
+    const panel = (dirty = false) => recipePanelModel({ me: ME, memory, view: controller.getView(), dirty, busy: false });
+    expect(panel().format).toEqual({ label: "Format recipe", disabled: false });
+    expect(panel(true).format).toEqual({ label: "Format recipe", disabled: true });
+    const first = controller.format();
+    const second = controller.format();
+    expect(panel().format).toEqual({ label: "Format recipe", disabled: true });
+    await Promise.all([first, second]);
+    await settle();
+    expect(server.methods()).toEqual(["GET", "POST"]);
+    expect(panel()).toMatchObject({ status: RECIPE_PANEL_TEXT.formatting, format: null });
+  });
+
+  it("resets the card view when changed text is saved", async () => {
+    const savedAgain = SAVED_AT + 10;
+    const { controller } = setup((_call, index) => json(200, index === 0 ? reply(READY) : reply(IDLE, { updatedAt: savedAgain })));
+    await controller.open(context());
+    expect(recipePanelModel({ me: ME, memory, view: controller.getView(), dirty: false, busy: false }).card).toEqual(card);
+    const saved = { ...memory, body: `${memory.body}\nAdd vanilla`, updatedAt: savedAgain };
+    // Rendered with the newly saved memory before the controller has opened it: the old card is gone.
+    expect(recipePanelModel({ me: ME, memory: saved, view: controller.getView(), dirty: false, busy: false })).toMatchObject({
+      card: null,
+      status: RECIPE_PANEL_TEXT.checking,
+      format: null,
+    });
+    await controller.open(context({ updatedAt: savedAgain }));
+    expect(recipePanelModel({ me: ME, memory: saved, view: controller.getView(), dirty: false, busy: false })).toMatchObject({
+      card: null,
+      format: { label: "Format recipe", disabled: false },
+    });
+  });
+});
+
+describe("recipeDetails", () => {
+  it("lists the yield and times the note gives, exactly as written", () => {
+    expect(recipeDetails(card)).toEqual([
+      ["Yield", "4"],
+      ["Prep time", "10 min"],
+    ]);
+    expect(recipeDetails({ ...card, servings: "", prepTime: "", cookTime: "1½–2 hours at 325°F" })).toEqual([["Cook time", "1½–2 hours at 325°F"]]);
+    expect(recipeDetails({ ...card, servings: "", prepTime: "", cookTime: "" })).toEqual([]);
+  });
+});
+
+describe("ingredient checks", () => {
+  const twice: RecipeCard = { ...card, ingredients: ["1 egg", "½ tsp salt", "1 egg"] };
+  const key = recipeCardKey(MEMORY_ID, SAVED_AT, twice);
+
+  it("ticks one of two identical lines without touching the other", () => {
+    expect(isIngredientChecked(NO_INGREDIENT_CHECKS, key, 0)).toBe(false);
+    const ticked = toggleIngredient(NO_INGREDIENT_CHECKS, key, 2);
+    expect([0, 1, 2].map((index) => isIngredientChecked(ticked, key, index))).toEqual([false, false, true]);
+    const both = toggleIngredient(ticked, key, 0);
+    expect([0, 1, 2].map((index) => isIngredientChecked(both, key, index))).toEqual([true, false, true]);
+    const unticked = toggleIngredient(both, key, 2);
+    expect([0, 1, 2].map((index) => isIngredientChecked(unticked, key, index))).toEqual([true, false, false]);
+    // Never mutated in place.
+    expect(NO_INGREDIENT_CHECKS).toEqual({ key: null, checked: [] });
+    expect(ticked.checked).toEqual([2]);
+  });
+
+  it("starts unticked for another card, saved version or memory", () => {
+    const ticked = toggleIngredient(NO_INGREDIENT_CHECKS, key, 1);
+    for (const other of [
+      recipeCardKey(MEMORY_ID, SAVED_AT + 1, twice),
+      recipeCardKey(MEMORY_ID + 1, SAVED_AT, twice),
+      recipeCardKey(MEMORY_ID, SAVED_AT, { ...twice, ingredients: ["1 egg", "½ tsp salt", "2 eggs"] }),
+    ]) {
+      expect(other).not.toBe(key);
+      expect(isIngredientChecked(ticked, other, 1)).toBe(false);
+      expect(toggleIngredient(ticked, other, 0)).toEqual({ key: other, checked: [0] });
+    }
+    expect(recipeCardKey(MEMORY_ID, SAVED_AT, { ...twice })).toBe(key);
   });
 });
