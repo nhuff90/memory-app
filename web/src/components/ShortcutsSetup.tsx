@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useState } from "react";
 import type { ApiToken, CreatedApiToken } from "../../../shared/types";
 import { createToken, errorMessage, listTokens, revokeToken } from "../api";
 import { formatWhen } from "../lib/format";
+import { WIDGET_HASH } from "../lib/widget";
 
 function deviceName(): string {
   const agent = navigator.userAgent;
@@ -58,6 +59,39 @@ function CopyField({ value }: { value: string }) {
       </code>
       <CopyButton text={value} />
     </span>
+  );
+}
+
+export function HomeScreenWidgetSetup() {
+  const base = window.location.origin;
+  return (
+    <details>
+      <summary className="cursor-pointer text-sm font-semibold text-indigo-700 dark:text-indigo-300">
+        Set up Add Memory and Search Memories
+      </summary>
+      <ol className="mt-2 list-decimal space-y-3 pl-5 text-sm leading-relaxed text-stone-600 dark:text-stone-300">
+        <li>
+          On your iPhone, open <b>Shortcuts</b> and create a folder named <b>Recall</b>.
+        </li>
+        <li>
+          Inside that folder, tap <b>+</b>. Name the shortcut <b>Add Memory</b>, add the <b>Open URLs</b> action,
+          and paste this address into it.
+          <CopyField value={`${base}/${WIDGET_HASH.remember}`} />
+        </li>
+        <li>
+          Create a second shortcut named <b>Search Memories</b> in the same folder. Add <b>Open URLs</b> with this address.
+          <CopyField value={`${base}/${WIDGET_HASH.recall}`} />
+        </li>
+        <li>
+          Touch and hold an empty spot on your Home Screen. Tap <b>Edit → Add Widget</b>, choose <b>Shortcuts</b>,
+          then add the medium widget.
+        </li>
+        <li>
+          Touch and hold the widget, tap <b>Edit Widget</b>, and choose the <b>Recall</b> folder.
+          Tap either shortcut to open Recall in your browser. Sign in if prompted.
+        </li>
+      </ol>
+    </details>
   );
 }
 

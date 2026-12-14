@@ -4,7 +4,7 @@ import { browserTimeZone, errorMessage, getMe, getUsage, logout, readSavedPhotoT
 import { photoTextStatus } from "../lib/photoText";
 import { KeywordManager } from "./KeywordManager";
 import { Sheet } from "./Sheet";
-import { ShortcutsSetup } from "./ShortcutsSetup";
+import { HomeScreenWidgetSetup, ShortcutsSetup } from "./ShortcutsSetup";
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -284,6 +284,10 @@ export function SettingsSheet({
           meError={error}
           onKeywordsRenamed={onKeywordsRenamed}
         />
+      </Section>
+
+      <Section title="iPhone Home Screen widget">
+        <HomeScreenWidgetSetup />
       </Section>
 
       {me && (

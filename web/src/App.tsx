@@ -12,6 +12,7 @@ import { UpdateBanner } from "./components/UpdateBanner";
 import { useKeywordVocabulary } from "./lib/hooks";
 import { keywordFilterAfterRename } from "./lib/keywords";
 import { useOutboxSync } from "./lib/outbox";
+import { widgetTab } from "./lib/widget";
 
 type Tab = "remember" | "recall";
 type Auth = "checking" | "in" | "out";
@@ -25,7 +26,9 @@ const TABS: { id: Tab; label: string }[] = [
 export default function App() {
   const [auth, setAuth] = useState<Auth>("checking");
   const [me, setMe] = useState<MeResponse | null>(null);
-  const [tab, setTab] = useState<Tab>(() => (localStorage.getItem(TAB_KEY) === "recall" ? "recall" : "remember"));
+  const [tab, setTab] = useState<Tab>(() => widgetTab(window.location.hash) ??
+    (localStorage.getItem(TAB_KEY) === "recall" ? "recall" : "remember"));
+  const [widgetVisits, setWidgetVisits] = useState({ remember: 0, recall: 0 });
   const [refreshKey, setRefreshKey] = useState(0);
   const [openMemory, setOpenMemory] = useState<Memory | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -55,9 +58,29 @@ export default function App() {
   }, [checkSession]);
 
   useEffect(() => {
+    // Leave the link pending through login or an open sheet with unsaved edits.
+    if (auth !== "in" || openMemory || settingsOpen) return;
+    function followWidgetLink() {
+      const target = widgetTab(window.location.hash);
+      if (!target) return;
+      setTab(target);
+      localStorage.setItem(TAB_KEY, target);
+      if (target === "recall") setKeywordFilter(null);
+      setWidgetVisits((previous) => ({ ...previous, [target]: previous[target] + 1 }));
+      // Consume the fragment so opening the same shortcut again fires hashchange.
+      window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
+    }
+    followWidgetLink();
+    window.addEventListener("hashchange", followWidgetLink);
+    return () => window.removeEventListener("hashchange", followWidgetLink);
+  }, [auth, openMemory, settingsOpen]);
+
+  useEffect(() => {
     if (auth !== "in") return;
-    (localStorage.getItem(TAB_KEY) === "recall" ? recallInput : rememberInput).current?.focus({ preventScroll: true });
-  }, [auth]);
+    const input = localStorage.getItem(TAB_KEY) === "recall" ? recallInput : rememberInput;
+    input.current?.focus({ preventScroll: true });
+    if (widgetVisits.remember || widgetVisits.recall) window.scrollTo(0, 0);
+  }, [auth, widgetVisits]);
 
   const changed = useCallback(() => setRefreshKey((key) => key + 1), []);
   useOutboxSync(auth === "in", changed);
@@ -144,6 +167,7 @@ export default function App() {
         </div>
         <div hidden={tab !== "recall"}>
           <RecallTab
+            key={widgetVisits.recall}
             inputRef={recallInput}
             refreshKey={refreshKey}
             aiEnabled={me?.aiEnabled ?? false}
