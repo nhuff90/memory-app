@@ -20,6 +20,14 @@ export const RECIPE_FORMAT_VERSION = 1;
 const FORMAT_VERSIONS: Record<SmartTagKind, number> = { recipe: RECIPE_FORMAT_VERSION };
 const KEYWORDS: Record<SmartTagKind, string> = { recipe: RECIPE_KEYWORD_KEY };
 
+/**
+ * The processor a normalized custom keyword (a `keywordKey`) selects, or null. Only the exact key counts: `recipes`
+ * or `family recipe` select nothing.
+ */
+export function smartTagKindForKeyword(key: string): SmartTagKind | null {
+  return SMART_TAG_KINDS.find((kind) => KEYWORDS[kind] === key) ?? null;
+}
+
 /** Why a memory can't have work requested: it doesn't exist, is outdated, lacks the keyword, or has no saved text. */
 export type SmartTagRejection = "missing" | "outdated" | "untagged" | "bodyless";
 
@@ -79,9 +87,12 @@ function assertKind(kind: string): asserts kind is SmartTagKind {
   if (!(SMART_TAG_KINDS as readonly string[]).includes(kind)) throw new TypeError(`Unknown Smart Tag kind: ${kind}`);
 }
 
-function ineligibility(source: SourceRow | undefined): SmartTagRejection | null {
+function ineligibility(
+  source: SourceRow | undefined,
+  options: { outdatedAllowed?: boolean } = {},
+): SmartTagRejection | null {
   if (!source) return "missing";
-  if (source.archived_at !== null) return "outdated";
+  if (source.archived_at !== null && !options.outdatedAllowed) return "outdated";
   if (source.tagged !== 1) return "untagged";
   if (!source.body.trim()) return "bodyless";
   return null;
@@ -120,8 +131,12 @@ function storedRecipeState(row: JobRow): RecipeState {
  * A request is identified by a fresh opaque ID and the digest of the saved note it reads. Eligibility (the memory
  * exists, isn't outdated, carries the processor's keyword and has saved text) and that digest are checked again
  * before dispatch, at completion and when the state is read, so a late result never replaces newer work or shows on a
- * changed memory. These writes touch only `smart_tag_jobs`: never the memory, its timestamps, enrichment, keywords,
- * receipts, photos, embeddings or the keyword index.
+ * changed memory. A ready card stays readable after its memory is marked outdated. These writes touch only
+ * `smart_tag_jobs`: never the memory, its timestamps, enrichment, keywords, receipts, photos, embeddings or the
+ * keyword index.
+ *
+ * `MemoryStore` calls `request` from a new capture's own transaction when the server turned automatic requests on,
+ * and `clear` / `cancelPending` from the transactions that change a memory's note, its keywords or its outdated state.
  */
 export class SmartTagStore {
   constructor(
@@ -177,14 +192,16 @@ export class SmartTagStore {
 
   /**
    * The memory's recipe card state. No row, a row of another format version, a row for an earlier version of the
-   * note, or a memory that is no longer eligible all read as `idle`. Only `ready` has a card and only `failed` has a
-   * reason; a stored card or reason that doesn't validate reads as `failed` with `invalid_reply`. Never writes.
+   * note, or a memory that is no longer eligible all read as `idle`, except that a ready card stays readable on a
+   * memory marked outdated (it still needs the keyword and the same note). Only `ready` has a card and only `failed`
+   * has a reason; a stored card or reason that doesn't validate reads as `failed` with `invalid_reply`. Never writes.
    */
   recipeState(memoryId: number): RecipeState {
     const row = this.row(memoryId, "recipe");
     if (!row || row.format_version !== RECIPE_FORMAT_VERSION) return idle();
-    if (!this.isCurrent(row)) return idle();
-    return storedRecipeState(row);
+    const state = storedRecipeState(row);
+    if (!this.isCurrent(row, { outdatedAllowed: state.status === "ready" })) return idle();
+    return state;
   }
 
   /**
@@ -288,6 +305,22 @@ export class SmartTagStore {
     })();
   }
 
+  /**
+   * Cancels a memory's unfinished work for every kind this app runs, so it is never sent and a late result for it is
+   * never saved. Finished rows (a ready card or a failure) and rows of an unknown format version are kept. Runs inside
+   * the caller's transaction when there is one. Returns how many requests were cancelled.
+   */
+  cancelPending(memoryId: number): number {
+    const remove = this.db.prepare(
+      `DELETE FROM smart_tag_jobs WHERE memory_id = ? AND kind = ? AND format_version = ? AND state = 'pending'`,
+    );
+    return this.db.transaction((): number => {
+      let removed = 0;
+      for (const kind of SMART_TAG_KINDS) removed += remove.run(memoryId, kind, FORMAT_VERSIONS[kind]).changes;
+      return removed;
+    })();
+  }
+
   private row(memoryId: number, kind: SmartTagKind): JobRow | undefined {
     return this.db.prepare(`SELECT * FROM smart_tag_jobs WHERE memory_id = ? AND kind = ?`).get(memoryId, kind) as
       | JobRow
@@ -324,10 +357,13 @@ export class SmartTagStore {
       .get(KEYWORDS[kind], memoryId) as SourceRow | undefined;
   }
 
-  /** Whether the row's memory is still eligible and still has the note the row was requested for. */
-  private isCurrent(row: JobRow): boolean {
+  /**
+   * Whether the row's memory is still eligible and still has the note the row was requested for. `outdatedAllowed`
+   * lets a memory marked outdated count, for reading a finished card only.
+   */
+  private isCurrent(row: JobRow, options: { outdatedAllowed?: boolean } = {}): boolean {
     const kind = row.kind as SmartTagKind;
     const source = this.source(row.memory_id, kind);
-    return ineligibility(source) === null && sourceDigest(source!.body) === row.source_digest;
+    return ineligibility(source, options) === null && sourceDigest(source!.body) === row.source_digest;
   }
 }
