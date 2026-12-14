@@ -1,0 +1,920 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { RecipeCard } from "../../../shared/recipe";
+import { ApiError, formatRecipe, getRecipe, onUnauthorized } from "../api";
+import {
+  canFormatRecipe,
+  MAX_AUTOMATIC_RECIPE_REFRESHES,
+  parseFormatReply,
+  parseRecipeResponse,
+  RECIPE_REFRESH_INTERVAL_MS,
+  RecipeController,
+  recipeError,
+  recipeFailureMessage,
+  recipeFormatBlocker,
+  supportsRecipes,
+  type RecipeContext,
+  type RecipeFormatInput,
+  type RecipeScheduler,
+  type RecipeView,
+} from "./recipe";
+
+const card: RecipeCard = {
+  title: "Pancakes",
+  servings: "4",
+  prepTime: "10 min",
+  cookTime: "",
+  ingredients: ["1½ cups flour", "2 eggs", "1 cup milk"],
+  steps: ["Whisk everything together.", "Cook on a hot griddle at 375°F."],
+  notes: [],
+};
+
+const ME = {
+  aiEnabled: true,
+  model: "claude",
+  photoCaptions: false,
+  counts: { memories: 1, photos: 0 },
+  capabilities: ["keyword-capture", "keyword-rename", "photo-text", "recipe-v1"],
+};
+const ME_AI_OFF = { ...ME, aiEnabled: false, model: null };
+const LEGACY_ME = { aiEnabled: true, model: "claude", photoCaptions: false, counts: { memories: 1, photos: 0 } };
+/** A capability list with a hole: index 0 is missing. */
+const SPARSE_CAPABILITIES: unknown[] = [];
+SPARSE_CAPABILITIES[1] = "recipe-v1";
+/** `/api/me` responses whose capabilities list recipe-v1 but are malformed, so recipes are unsupported. */
+const MALFORMED_CAPABILITY_MES = [
+  { ...ME, capabilities: [1, null, "recipe-v1"] },
+  { ...ME, capabilities: ["recipe-v1", { name: "recipe-v1" }] },
+  { ...ME, capabilities: ["recipe-v1", ["recipe-v1"]] },
+  { ...ME, capabilities: ["recipe-v1", undefined] },
+  { ...ME, capabilities: ["recipe-v1", true] },
+  { ...ME, capabilities: SPARSE_CAPABILITIES },
+];
+
+const MEMORY_ID = 7;
+const SAVED_AT = 1_700_000_000_000;
+
+const reply = (state: unknown, overrides: Record<string, unknown> = {}) => ({ memoryId: MEMORY_ID, updatedAt: SAVED_AT, state, ...overrides });
+const IDLE = { status: "idle" };
+const PENDING = { status: "pending" };
+const READY = { status: "ready", card };
+const failed = (reason: string) => ({ status: "failed", reason });
+
+interface FetchCall {
+  path: string;
+  method: string;
+  body: unknown;
+  init: RequestInit;
+}
+
+const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+/** A fake server: every request is recorded and answered by `handler`. A thrown error is a network failure. */
+function fakeFetch(handler: (call: FetchCall, index: number) => Response | Promise<Response>) {
+  const calls: FetchCall[] = [];
+  const fetch = vi.fn((path: string, init: RequestInit = {}) => {
+    const call: FetchCall = { path, method: init.method ?? "GET", body: init.body, init };
+    calls.push(call);
+    const index = calls.length - 1;
+    return Promise.resolve().then(() => handler(call, index));
+  });
+  vi.stubGlobal("fetch", fetch);
+  return { calls, fetch, methods: () => calls.map((call) => call.method) };
+}
+
+/** Answers in order; the last answer repeats. */
+const script =
+  (...answers: ((call: FetchCall) => Response | Promise<Response>)[]) =>
+  (call: FetchCall, index: number) =>
+    answers[Math.min(index, answers.length - 1)]!(call);
+
+const offline = (): Response => {
+  throw new TypeError("Failed to fetch");
+};
+
+/** A reply that only settles when the request is aborted, like a real fetch. */
+const untilAborted = (call: FetchCall) =>
+  new Promise<Response>((_resolve, reject) => {
+    const abort = () => reject(new DOMException("The operation was aborted.", "AbortError"));
+    if (call.init.signal?.aborted) abort();
+    call.init.signal?.addEventListener("abort", abort);
+  });
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+/** An injected scheduler the test fires by hand. */
+function manualScheduler() {
+  const timers: { callback: () => void; ms: number; cleared: boolean; fired: boolean }[] = [];
+  const scheduler: RecipeScheduler = {
+    set: (callback, ms) => {
+      const timer = { callback, ms, cleared: false, fired: false };
+      timers.push(timer);
+      return timer;
+    },
+    clear: (handle) => {
+      (handle as { cleared: boolean }).cleared = true;
+    },
+  };
+  const live = () => timers.filter((timer) => !timer.cleared && !timer.fired);
+  return {
+    scheduler,
+    timers,
+    live,
+    fire() {
+      const timer = live()[0];
+      if (!timer) throw new Error("No refresh is scheduled.");
+      timer.fired = true;
+      timer.callback();
+    },
+  };
+}
+
+/** Lets fake fetches and response parsing finish. */
+const settle = async () => {
+  for (let turn = 0; turn < 3; turn++) await new Promise<void>((resolve) => setTimeout(resolve, 0));
+};
+
+const context = (overrides: Partial<RecipeContext> = {}): RecipeContext => ({
+  memoryId: MEMORY_ID,
+  updatedAt: SAVED_AT,
+  me: ME,
+  active: true,
+  ...overrides,
+});
+
+const controllers: RecipeController[] = [];
+function setup(handler: (call: FetchCall, index: number) => Response | Promise<Response>) {
+  const server = fakeFetch(handler);
+  const timers = manualScheduler();
+  const controller = new RecipeController({ scheduler: timers.scheduler });
+  controllers.push(controller);
+  return { server, timers, controller };
+}
+
+afterEach(() => {
+  for (const controller of controllers.splice(0)) controller.dispose();
+  onUnauthorized(() => {});
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+describe("supportsRecipes", () => {
+  it("is false for older servers and missing or malformed capabilities", () => {
+    for (const me of [null, undefined, "recipe-v1", 42, [], {}, LEGACY_ME, { ...ME, capabilities: "recipe-v1" }, { ...ME, capabilities: null }]) {
+      expect(supportsRecipes(me)).toBe(false);
+    }
+    expect(supportsRecipes({ ...ME, capabilities: ["photo-text", "keyword-rename"] })).toBe(false);
+    expect(supportsRecipes({ ...ME, capabilities: ["recipe-v2", "Recipe-v1", " recipe-v1"] })).toBe(false);
+    expect(supportsRecipes({ ...ME, capabilities: { 0: "recipe-v1", length: 1 } })).toBe(false);
+  });
+
+  it("is false when the list has a non-string or missing entry, even beside recipe-v1", () => {
+    for (const me of MALFORMED_CAPABILITY_MES) expect(supportsRecipes(me)).toBe(false);
+  });
+
+  it("is true when an array of strings lists recipe-v1, whether or not Claude is on", () => {
+    expect(supportsRecipes(ME)).toBe(true);
+    expect(supportsRecipes(ME_AI_OFF)).toBe(true);
+    expect(supportsRecipes({ capabilities: ["recipe-v1"] })).toBe(true);
+    expect(supportsRecipes({ capabilities: ["", "recipe-v1", "recipe-v1"] })).toBe(true);
+  });
+});
+
+describe("parseRecipeResponse", () => {
+  it("accepts every valid state for the requested memory", () => {
+    expect(parseRecipeResponse(reply(IDLE), MEMORY_ID)).toEqual({ memoryId: MEMORY_ID, updatedAt: SAVED_AT, state: IDLE });
+    expect(parseRecipeResponse(reply(PENDING), MEMORY_ID)).toEqual({ memoryId: MEMORY_ID, updatedAt: SAVED_AT, state: PENDING });
+    expect(parseRecipeResponse(reply(READY), MEMORY_ID)).toEqual({ memoryId: MEMORY_ID, updatedAt: SAVED_AT, state: READY });
+    for (const reason of ["not_recipe", "invalid_reply", "unavailable"]) {
+      expect(parseRecipeResponse(reply(failed(reason)), MEMORY_ID)?.state).toEqual(failed(reason));
+    }
+    expect(parseRecipeResponse(reply(IDLE, { updatedAt: 0 }), MEMORY_ID)?.updatedAt).toBe(0);
+  });
+
+  it("ignores extra envelope fields from a newer server", () => {
+    expect(parseRecipeResponse({ ...reply(READY), model: "claude" }, MEMORY_ID)).toEqual({ memoryId: MEMORY_ID, updatedAt: SAVED_AT, state: READY });
+  });
+
+  it("rejects malformed envelopes, another memory and bad saved timestamps", () => {
+    for (const value of [
+      null,
+      undefined,
+      "ready",
+      42,
+      [reply(READY)],
+      {},
+      // The bare state, without the envelope.
+      READY,
+      { status: "ready", card },
+      { memoryId: MEMORY_ID, state: READY },
+      { updatedAt: SAVED_AT, state: READY },
+      { memoryId: MEMORY_ID, updatedAt: SAVED_AT },
+      reply(READY, { memoryId: 8 }),
+      reply(READY, { memoryId: "7" }),
+      reply(READY, { updatedAt: String(SAVED_AT) }),
+      reply(READY, { updatedAt: -1 }),
+      reply(READY, { updatedAt: 1.5 }),
+      reply(READY, { updatedAt: Number.NaN }),
+      reply(READY, { updatedAt: null }),
+    ]) {
+      expect(parseRecipeResponse(value, MEMORY_ID)).toBeNull();
+    }
+  });
+
+  it("rejects unknown statuses, invalid cards and unknown failure reasons", () => {
+    for (const state of [
+      null,
+      "ready",
+      {},
+      { status: "queued" },
+      { status: "processing" },
+      { status: "READY", card },
+      { status: "idle", card },
+      { status: "pending", reason: "unavailable" },
+      { status: "ready" },
+      { status: "ready", card: null },
+      { status: "ready", card: { ...card, ingredients: [] } },
+      { status: "ready", card: { ...card, steps: ["  "] } },
+      { status: "ready", card: { ...card, extra: "x" } },
+      { status: "ready", card: { title: "Pancakes" } },
+      { status: "ready", card: { ...card, notes: [1] } },
+      { status: "ready", card: { ...card, title: "x".repeat(20_001) } },
+      { status: "failed" },
+      failed("timeout"),
+      failed("Error: 500 from upstream"),
+      { status: "failed", reason: "unavailable", message: "raw model output" },
+    ]) {
+      expect(parseRecipeResponse(reply(state), MEMORY_ID)).toBeNull();
+    }
+  });
+});
+
+describe("parseFormatReply", () => {
+  it("accepts 202 with pending and 200 with a ready card", () => {
+    expect(parseFormatReply({ status: 202, data: reply(PENDING) }, MEMORY_ID)?.state).toEqual(PENDING);
+    expect(parseFormatReply({ status: 200, data: reply(READY) }, MEMORY_ID)?.state).toEqual(READY);
+  });
+
+  it("rejects other statuses, other states, and a status that disagrees with the state", () => {
+    expect(parseFormatReply({ status: 200, data: reply(PENDING) }, MEMORY_ID)).toBeNull();
+    expect(parseFormatReply({ status: 202, data: reply(READY) }, MEMORY_ID)).toBeNull();
+    expect(parseFormatReply({ status: 200, data: reply(IDLE) }, MEMORY_ID)).toBeNull();
+    expect(parseFormatReply({ status: 200, data: reply(failed("unavailable")) }, MEMORY_ID)).toBeNull();
+    expect(parseFormatReply({ status: 201, data: reply(PENDING) }, MEMORY_ID)).toBeNull();
+    expect(parseFormatReply({ status: 204, data: undefined }, MEMORY_ID)).toBeNull();
+    expect(parseFormatReply({ status: 202, data: reply(PENDING, { memoryId: 8 }) }, MEMORY_ID)).toBeNull();
+    expect(parseFormatReply({ status: 202, data: { status: "pending" } }, MEMORY_ID)).toBeNull();
+  });
+});
+
+describe("recipeFailureMessage", () => {
+  it("has distinct copy for incomplete recipe text, invalid output and temporary unavailability", () => {
+    const messages = ["not_recipe", "invalid_reply", "unavailable"].map(recipeFailureMessage);
+    expect(new Set(messages).size).toBe(3);
+    expect(messages[0]).toMatch(/ingredients and steps/);
+    expect(messages[1]).toMatch(/couldn't turn this note into a recipe card/);
+    expect(messages[2]).toMatch(/temporarily unavailable/);
+  });
+
+  it("never echoes an unknown reason", () => {
+    for (const reason of ["timeout", "constructor", "toString", "", null, 42, { reason: "x" }]) {
+      const message = recipeFailureMessage(reason);
+      expect(message).toBe("Recall couldn't format this recipe.");
+    }
+  });
+});
+
+describe("recipeError", () => {
+  it("maps failures to the app's own copy and actions, never offering to format again", () => {
+    const cases: [unknown, string, string][] = [
+      [new ApiError(0, "offline", "Can't reach Recall right now."), "offline", "read"],
+      [new ApiError(401, "unauthorized", "Please log in."), "signed_out", "none"],
+      [new ApiError(404, "not_found", "Not found."), "not_found", "none"],
+      [new ApiError(409, "changed", "This memory changed since it was opened."), "changed", "reopen"],
+      [new ApiError(409, "outdated", "Restore it."), "outdated", "read"],
+      [new ApiError(409, "untagged", "Add the Recipe keyword."), "untagged", "read"],
+      [new ApiError(409, "empty_note", "No text."), "empty_note", "read"],
+      [new ApiError(409, "something_new", "Raw server text"), "error", "read"],
+      [new ApiError(503, "recipe_unavailable", "Formatting recipes isn't available."), "unavailable", "read"],
+      [new ApiError(502, "error", "Bad gateway"), "unavailable", "read"],
+      [new ApiError(500, "error", "Internal stack trace"), "error", "read"],
+      [new Error("boom"), "error", "read"],
+      ["boom", "error", "read"],
+    ];
+    for (const [error, problem, action] of cases) {
+      const result = recipeError(error);
+      expect(result).toMatchObject({ problem, action });
+      expect(result.message).not.toMatch(/Raw server text|stack trace|boom/);
+    }
+    expect(recipeError(new ApiError(409, "changed", "x")).message).toMatch(/Reopen the saved note/);
+  });
+});
+
+describe("recipeFormatBlocker", () => {
+  const memory = { id: MEMORY_ID, updatedAt: SAVED_AT, body: "Pancakes\n1½ cups flour", customKeywords: ["Breakfast", "Recipe"], archivedAt: null };
+  const view: RecipeFormatInput["view"] = { memoryId: MEMORY_ID, updatedAt: SAVED_AT, state: { status: "idle" }, activity: "none", error: null };
+  const input = (overrides: Partial<RecipeFormatInput> = {}): RecipeFormatInput => ({ me: ME, memory, view, dirty: false, ...overrides });
+
+  it("allows formatting an eligible idle or failed card", () => {
+    expect(recipeFormatBlocker(input())).toBeNull();
+    expect(canFormatRecipe(input())).toBe(true);
+    for (const reason of ["not_recipe", "invalid_reply", "unavailable"] as const) {
+      expect(recipeFormatBlocker(input({ view: { ...view, state: { status: "failed", reason } } }))).toBeNull();
+    }
+    // Any display spelling of the Recipe keyword counts.
+    for (const keyword of ["recipe", "RECIPE", " Recipe "]) {
+      expect(recipeFormatBlocker(input({ memory: { ...memory, customKeywords: [keyword] } }))).toBeNull();
+    }
+  });
+
+  it("needs recipe-v1 and aiEnabled === true", () => {
+    expect(recipeFormatBlocker(input({ me: LEGACY_ME }))).toBe("unsupported");
+    expect(recipeFormatBlocker(input({ me: { ...ME, capabilities: "recipe-v1" } }))).toBe("unsupported");
+    expect(recipeFormatBlocker(input({ me: null }))).toBe("unsupported");
+    for (const me of MALFORMED_CAPABILITY_MES) {
+      expect(recipeFormatBlocker(input({ me }))).toBe("unsupported");
+      expect(canFormatRecipe(input({ me }))).toBe(false);
+    }
+    for (const aiEnabled of [false, undefined, null, "true", 1]) {
+      expect(recipeFormatBlocker(input({ me: { ...ME, aiEnabled } }))).toBe("ai_off");
+    }
+  });
+
+  it("needs an active memory with the saved Recipe keyword and a nonblank saved body", () => {
+    expect(recipeFormatBlocker(input({ memory: { ...memory, archivedAt: SAVED_AT } }))).toBe("outdated");
+    for (const customKeywords of [[], ["recipes"], ["family recipe"], ["#recipe"], ["Breakfast"]]) {
+      expect(recipeFormatBlocker(input({ memory: { ...memory, customKeywords } }))).toBe("untagged");
+    }
+    for (const body of ["", "   ", "\n\t"]) {
+      expect(recipeFormatBlocker(input({ memory: { ...memory, body } }))).toBe("empty_note");
+    }
+  });
+
+  it("refuses while the editor is dirty or another request runs", () => {
+    expect(recipeFormatBlocker(input({ dirty: true }))).toBe("unsaved_changes");
+    expect(recipeFormatBlocker(input({ view: { ...view, activity: "reading" } }))).toBe("busy");
+    expect(recipeFormatBlocker(input({ view: { ...view, activity: "formatting" } }))).toBe("busy");
+  });
+
+  it("refuses when the state isn't known for exactly this saved version, or after an error", () => {
+    expect(recipeFormatBlocker(input({ view: { ...view, state: null } }))).toBe("unknown_state");
+    expect(recipeFormatBlocker(input({ view: { ...view, memoryId: 8 } }))).toBe("unknown_state");
+    expect(recipeFormatBlocker(input({ view: { ...view, updatedAt: SAVED_AT - 1 } }))).toBe("unknown_state");
+    expect(recipeFormatBlocker(input({ view: { ...view, memoryId: null, updatedAt: null } }))).toBe("unknown_state");
+    expect(recipeFormatBlocker(input({ view: { ...view, error: recipeError(new ApiError(0, "offline", "x")) } }))).toBe("unknown_state");
+  });
+
+  it("refuses when a card is already pending or ready", () => {
+    expect(recipeFormatBlocker(input({ view: { ...view, state: { status: "pending" } } }))).toBe("not_needed");
+    expect(recipeFormatBlocker(input({ view: { ...view, state: { status: "ready", card } } }))).toBe("not_needed");
+  });
+});
+
+describe("recipe API wrappers", () => {
+  it("reads GET /api/memories/:id/recipe with no-store, no body and the session cookie", async () => {
+    const server = fakeFetch(() => json(200, reply(READY)));
+    await expect(getRecipe(MEMORY_ID)).resolves.toEqual(reply(READY));
+    expect(server.calls).toHaveLength(1);
+    const { path, method, body, init } = server.calls[0]!;
+    expect(path).toBe("/api/memories/7/recipe");
+    expect(method).toBe("GET");
+    expect(body).toBeUndefined();
+    expect(init.cache).toBe("no-store");
+    expect(init.credentials).toBe("same-origin");
+  });
+
+  it("posts only { expectedUpdatedAt } and returns 202 and 200 with their status", async () => {
+    const server = fakeFetch(script(() => json(202, reply(PENDING)), () => json(200, reply(READY))));
+    await expect(formatRecipe(MEMORY_ID, SAVED_AT)).resolves.toEqual({ status: 202, data: reply(PENDING) });
+    await expect(formatRecipe(MEMORY_ID, SAVED_AT)).resolves.toEqual({ status: 200, data: reply(READY) });
+    for (const { path, method, body, init } of server.calls) {
+      expect(path).toBe("/api/memories/7/recipe");
+      expect(method).toBe("POST");
+      expect(typeof body).toBe("string");
+      expect(JSON.parse(body as string)).toStrictEqual({ expectedUpdatedAt: SAVED_AT });
+      expect(new Headers(init.headers).get("content-type")).toBe("application/json");
+      expect(init.credentials).toBe("same-origin");
+    }
+  });
+
+  it("passes the abort signal through and rejects with AbortError", async () => {
+    const server = fakeFetch(untilAborted);
+    const reading = new AbortController();
+    const read = getRecipe(MEMORY_ID, reading.signal);
+    reading.abort();
+    await expect(read).rejects.toMatchObject({ name: "AbortError" });
+    expect(server.calls[0]!.init.signal).toBe(reading.signal);
+
+    const formatting = new AbortController();
+    const format = formatRecipe(MEMORY_ID, SAVED_AT, formatting.signal);
+    formatting.abort();
+    await expect(format).rejects.toMatchObject({ name: "AbortError" });
+    expect(server.calls[1]!.init.signal).toBe(formatting.signal);
+  });
+
+  it("keeps the normal 401 handling", async () => {
+    const signedOut = vi.fn();
+    onUnauthorized(signedOut);
+    fakeFetch(() => json(401, { error: "unauthorized", message: "Please log in." }));
+    await expect(getRecipe(MEMORY_ID)).rejects.toMatchObject({ status: 401, code: "unauthorized" });
+    await expect(formatRecipe(MEMORY_ID, SAVED_AT)).rejects.toMatchObject({ status: 401, code: "unauthorized" });
+    expect(signedOut).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports offline, conflicts and unavailability as ApiErrors", async () => {
+    fakeFetch(
+      script(
+        offline,
+        () => json(409, { error: "changed", message: "This memory changed since it was opened. Reload it and try again." }),
+        () => json(503, { error: "recipe_unavailable", message: "Formatting recipes isn't available on this server right now." }),
+      ),
+    );
+    const error = await getRecipe(MEMORY_ID).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ status: 0, code: "offline" });
+    await expect(formatRecipe(MEMORY_ID, SAVED_AT)).rejects.toMatchObject({ status: 409, code: "changed" });
+    await expect(formatRecipe(MEMORY_ID, SAVED_AT)).rejects.toMatchObject({ status: 503, code: "recipe_unavailable" });
+  });
+});
+
+describe("RecipeController", () => {
+  it("does nothing for a server without recipe-v1", async () => {
+    for (const me of [LEGACY_ME, { ...ME, capabilities: "recipe-v1" }, { ...ME, capabilities: undefined }, null, ...MALFORMED_CAPABILITY_MES]) {
+      const { server, timers, controller } = setup(() => json(200, reply(READY)));
+      await controller.open(context({ me }));
+      await controller.refresh();
+      await controller.format();
+      await settle();
+      expect(server.calls).toHaveLength(0);
+      expect(timers.timers).toHaveLength(0);
+      expect(controller.getView().state).toBeNull();
+    }
+  });
+
+  it("reads a ready card once, with Claude off too, and never polls it", async () => {
+    for (const me of [ME, ME_AI_OFF]) {
+      const { server, timers, controller } = setup(() => json(200, reply(READY)));
+      await controller.open(context({ me }));
+      expect(server.calls).toHaveLength(1);
+      expect(server.calls[0]!.init.cache).toBe("no-store");
+      expect(controller.getView()).toMatchObject({ memoryId: MEMORY_ID, updatedAt: SAVED_AT, state: READY, activity: "none", error: null });
+      await settle();
+      expect(timers.timers).toHaveLength(0);
+      expect(server.calls).toHaveLength(1);
+    }
+  });
+
+  it("refreshes a pending card one read at a time about every 3 seconds until it is ready", async () => {
+    const slow = deferred<Response>();
+    const { server, timers, controller } = setup(
+      script(
+        () => json(200, reply(PENDING)),
+        () => slow.promise,
+        () => json(200, reply(PENDING)),
+        () => json(200, reply(READY)),
+      ),
+    );
+    const views: RecipeView[] = [];
+    controller.subscribe((view) => views.push(view));
+    await controller.open(context());
+    expect(controller.getView()).toMatchObject({ state: PENDING, refreshScheduled: true, automaticRefreshes: 0 });
+    expect(timers.live()).toHaveLength(1);
+    expect(timers.live()[0]!.ms).toBe(RECIPE_REFRESH_INTERVAL_MS);
+    expect(RECIPE_REFRESH_INTERVAL_MS).toBe(3_000);
+
+    timers.fire();
+    expect(server.calls).toHaveLength(2);
+    expect(controller.getView()).toMatchObject({ activity: "reading", refreshScheduled: false, automaticRefreshes: 1 });
+    // While that read is slow, nothing else is scheduled or sent, and a manual refresh waits its turn.
+    await settle();
+    expect(timers.live()).toHaveLength(0);
+    await controller.refresh();
+    expect(server.calls).toHaveLength(2);
+
+    slow.resolve(json(200, reply(PENDING)));
+    await settle();
+    expect(timers.live()).toHaveLength(1);
+    timers.fire();
+    await settle();
+    timers.fire();
+    await settle();
+    expect(server.calls).toHaveLength(4);
+    expect(server.methods()).toEqual(["GET", "GET", "GET", "GET"]);
+    expect(controller.getView()).toMatchObject({ state: READY, activity: "none", refreshScheduled: false, automaticRefreshes: 3, refreshLimitReached: false });
+    expect(timers.live()).toHaveLength(0);
+    expect(views.every((view) => view.memoryId === MEMORY_ID)).toBe(true);
+  });
+
+  it("stops refreshing at failed and idle", async () => {
+    for (const terminal of [failed("not_recipe"), failed("invalid_reply"), failed("unavailable"), IDLE]) {
+      const { server, timers, controller } = setup(script(() => json(200, reply(PENDING)), () => json(200, reply(terminal))));
+      await controller.open(context());
+      timers.fire();
+      await settle();
+      expect(controller.getView()).toMatchObject({ state: terminal, refreshScheduled: false, error: null });
+      expect(timers.live()).toHaveLength(0);
+      expect(server.calls).toHaveLength(2);
+    }
+  });
+
+  it("stops after 20 automatic refreshes; the user can still refresh without starting new work", async () => {
+    const { server, timers, controller } = setup(() => json(200, reply(PENDING)));
+    await controller.open(context());
+    for (let refresh = 1; refresh <= MAX_AUTOMATIC_RECIPE_REFRESHES; refresh++) {
+      timers.fire();
+      await settle();
+      expect(controller.getView().automaticRefreshes).toBe(refresh);
+    }
+    expect(MAX_AUTOMATIC_RECIPE_REFRESHES).toBe(20);
+    expect(server.calls).toHaveLength(1 + MAX_AUTOMATIC_RECIPE_REFRESHES);
+    expect(controller.getView()).toMatchObject({ state: PENDING, refreshLimitReached: true, refreshScheduled: false });
+    expect(timers.live()).toHaveLength(0);
+
+    await controller.refresh();
+    await settle();
+    expect(server.calls).toHaveLength(2 + MAX_AUTOMATIC_RECIPE_REFRESHES);
+    expect(timers.live()).toHaveLength(0);
+    expect(controller.getView()).toMatchObject({ state: PENDING, refreshLimitReached: true });
+    // Formatting isn't offered for a pending card, so nothing was ever posted.
+    await controller.format();
+    expect(server.methods().every((method) => method === "GET")).toBe(true);
+  });
+
+  it("keeps an exhausted refresh budget when an invalid reply clears the state and the card is pending again", async () => {
+    for (const invalid of [reply({ status: "queued" }), reply(PENDING, { updatedAt: SAVED_AT + 1 }), null]) {
+      let answer = () => json(200, reply(PENDING));
+      const { server, timers, controller } = setup(() => answer());
+      await controller.open(context());
+      for (let refresh = 0; refresh < MAX_AUTOMATIC_RECIPE_REFRESHES; refresh++) {
+        timers.fire();
+        await settle();
+      }
+      expect(controller.getView()).toMatchObject({ state: PENDING, automaticRefreshes: MAX_AUTOMATIC_RECIPE_REFRESHES, refreshLimitReached: true });
+      const scheduled = timers.timers.length;
+
+      // The user's refresh gets an invalid reply: the state is cleared, the budget is not.
+      answer = () => json(200, invalid);
+      await controller.refresh();
+      expect(controller.getView()).toMatchObject({ state: null, automaticRefreshes: MAX_AUTOMATIC_RECIPE_REFRESHES, refreshLimitReached: true });
+      expect(controller.getView().error).not.toBeNull();
+
+      // Their next refresh reads the same pending work: still exhausted, nothing scheduled.
+      answer = () => json(200, reply(PENDING));
+      await controller.refresh();
+      await settle();
+      expect(controller.getView()).toMatchObject({
+        state: PENDING,
+        error: null,
+        automaticRefreshes: MAX_AUTOMATIC_RECIPE_REFRESHES,
+        refreshLimitReached: true,
+        refreshScheduled: false,
+      });
+      expect(timers.live()).toHaveLength(0);
+      expect(timers.timers).toHaveLength(scheduled);
+
+      // A manual refresh is still available, and is still only a read.
+      await controller.refresh();
+      await settle();
+      await controller.format();
+      expect(server.calls).toHaveLength(MAX_AUTOMATIC_RECIPE_REFRESHES + 4);
+      expect(server.methods().every((method) => method === "GET")).toBe(true);
+      expect(timers.timers).toHaveLength(scheduled);
+      expect(controller.getView()).toMatchObject({ state: PENDING, refreshLimitReached: true });
+    }
+  });
+
+  it("still gives new work and a new saved version a fresh refresh budget", async () => {
+    let answer = () => json(200, reply(PENDING));
+    const { server, timers, controller } = setup(() => answer());
+    const exhaust = async () => {
+      for (let refresh = 0; refresh < MAX_AUTOMATIC_RECIPE_REFRESHES; refresh++) {
+        timers.fire();
+        await settle();
+      }
+      expect(controller.getView()).toMatchObject({ state: PENDING, refreshLimitReached: true, refreshScheduled: false });
+      expect(timers.live()).toHaveLength(0);
+    };
+    await controller.open(context());
+    await exhaust();
+
+    // After an invalid reply, the card turns out to have failed; formatting it again is new work.
+    answer = () => json(200, reply({ status: "queued" }));
+    await controller.refresh();
+    answer = () => json(200, reply(failed("unavailable")));
+    await controller.refresh();
+    expect(controller.getView()).toMatchObject({ state: failed("unavailable"), error: null });
+    answer = () => json(202, reply(PENDING));
+    await controller.format();
+    expect(controller.getView()).toMatchObject({ state: PENDING, automaticRefreshes: 0, refreshLimitReached: false, refreshScheduled: true });
+    expect(timers.live()).toHaveLength(1);
+
+    answer = () => json(200, reply(PENDING));
+    await exhaust();
+
+    // A new saved version of the note starts over.
+    answer = () => json(200, reply(PENDING, { updatedAt: SAVED_AT + 10 }));
+    await controller.open(context({ updatedAt: SAVED_AT + 10 }));
+    expect(controller.getView()).toMatchObject({
+      updatedAt: SAVED_AT + 10,
+      state: PENDING,
+      automaticRefreshes: 0,
+      refreshLimitReached: false,
+      refreshScheduled: true,
+    });
+    expect(timers.live()).toHaveLength(1);
+    expect(server.methods().filter((method) => method === "POST")).toHaveLength(1);
+  });
+
+  it("doesn't refresh a pending card while Claude is off, but reads it when asked and resumes when Claude is on", async () => {
+    const { server, timers, controller } = setup(() => json(200, reply(PENDING)));
+    await controller.open(context({ me: ME_AI_OFF }));
+    expect(controller.getView().state).toEqual(PENDING);
+    expect(timers.timers).toHaveLength(0);
+    await controller.refresh();
+    expect(server.calls).toHaveLength(2);
+    expect(timers.timers).toHaveLength(0);
+
+    await controller.open(context({ me: ME }));
+    expect(server.calls).toHaveLength(2);
+    expect(timers.live()).toHaveLength(1);
+    await controller.open(context({ me: ME_AI_OFF }));
+    expect(timers.live()).toHaveLength(0);
+    expect(controller.getView().refreshScheduled).toBe(false);
+  });
+
+  it("never formats with Claude off", async () => {
+    const { server, controller } = setup(() => json(200, reply(IDLE)));
+    await controller.open(context({ me: ME_AI_OFF }));
+    await controller.format();
+    expect(server.methods()).toEqual(["GET"]);
+  });
+
+  it("only requests while the section is shown, and clears the timer and aborts when it is hidden", async () => {
+    const { server, timers, controller } = setup(script(() => json(200, reply(PENDING)), untilAborted, () => json(200, reply(PENDING))));
+    await controller.open(context({ active: false }));
+    expect(server.calls).toHaveLength(0);
+
+    await controller.open(context());
+    expect(timers.live()).toHaveLength(1);
+    const staleTimer = timers.live()[0]!;
+    await controller.open(context({ active: false }));
+    expect(timers.live()).toHaveLength(0);
+    // Even if a cleared timer fired anyway, nothing would be sent.
+    staleTimer.callback();
+    expect(server.calls).toHaveLength(1);
+
+    // Shown again: read again. Hidden mid-read: that read is aborted.
+    void controller.open(context());
+    expect(server.calls).toHaveLength(2);
+    await controller.open(context({ active: false }));
+    expect(server.calls[1]!.init.signal?.aborted).toBe(true);
+    await settle();
+    expect(controller.getView()).toMatchObject({ state: PENDING, activity: "none", error: null, refreshScheduled: false });
+    expect(timers.live()).toHaveLength(0);
+    await controller.refresh();
+    await controller.format();
+    expect(server.calls).toHaveLength(2);
+  });
+
+  it("aborts a read when another memory opens and never shows the previous memory's reply", async () => {
+    const late = deferred<Response>();
+    const { server, controller } = setup((call) =>
+      call.path === "/api/memories/7/recipe" ? late.promise : json(200, { memoryId: 8, updatedAt: 5, state: IDLE }),
+    );
+    void controller.open(context());
+    expect(controller.getView()).toMatchObject({ memoryId: 7, activity: "reading" });
+    await controller.open(context({ memoryId: 8, updatedAt: 5 }));
+    expect(server.calls[0]!.init.signal?.aborted).toBe(true);
+    expect(server.calls[1]!.path).toBe("/api/memories/8/recipe");
+    expect(controller.getView()).toMatchObject({ memoryId: 8, updatedAt: 5, state: IDLE });
+
+    // The first server ignored the abort and answers late: still ignored.
+    late.resolve(json(200, reply(READY)));
+    await settle();
+    expect(controller.getView()).toMatchObject({ memoryId: 8, updatedAt: 5, state: IDLE, error: null });
+  });
+
+  it("never lets a delayed reply undo a newer one", async () => {
+    const late = deferred<Response>();
+    const { timers, controller } = setup(script(() => late.promise, () => json(200, reply(READY))));
+    void controller.open(context());
+    await controller.open(context({ active: false }));
+    await controller.open(context());
+    expect(controller.getView().state).toEqual(READY);
+
+    late.resolve(json(200, reply(PENDING)));
+    await settle();
+    expect(controller.getView()).toMatchObject({ state: READY, activity: "none", refreshScheduled: false });
+    expect(timers.timers).toHaveLength(0);
+  });
+
+  it("rejects a reply for another saved version and suggests reopening the saved note", async () => {
+    for (const updatedAt of [SAVED_AT + 1, SAVED_AT - 1]) {
+      const { server, timers, controller } = setup(() => json(200, reply(READY, { updatedAt })));
+      await controller.open(context());
+      expect(controller.getView()).toMatchObject({ state: null, error: { problem: "changed", action: "reopen" } });
+      expect(timers.timers).toHaveLength(0);
+      expect(server.methods()).toEqual(["GET"]);
+    }
+  });
+
+  it("shows malformed replies as an error with a read retry, never as idle or a reason to format", async () => {
+    for (const body of [
+      reply({ status: "queued" }),
+      reply({ status: "ready", card: { ...card, steps: [] } }),
+      reply(failed("timeout")),
+      reply(IDLE, { memoryId: 8 }),
+      { status: "idle" },
+      null,
+      "idle",
+    ]) {
+      const { server, timers, controller } = setup(() => json(200, body));
+      await controller.open(context());
+      const view = controller.getView();
+      expect(view).toMatchObject({ state: null, activity: "none", error: { problem: "bad_response", action: "read" } });
+      expect(recipeFormatBlocker({ me: ME, memory: { id: MEMORY_ID, updatedAt: SAVED_AT, body: "Pancakes", customKeywords: ["Recipe"], archivedAt: null }, view, dirty: false })).toBe(
+        "unknown_state",
+      );
+      await controller.format();
+      await settle();
+      expect(server.methods()).toEqual(["GET"]);
+      expect(timers.timers).toHaveLength(0);
+    }
+  });
+
+  it("formats with one POST of the saved version, then refreshes until ready", async () => {
+    const { server, timers, controller } = setup(
+      script(
+        () => json(200, reply(failed("unavailable"))),
+        () => json(202, reply(PENDING)),
+        () => json(200, reply(READY)),
+      ),
+    );
+    await controller.open(context());
+    expect(controller.getView().state).toEqual(failed("unavailable"));
+    const formatting = controller.format();
+    expect(controller.getView().activity).toBe("formatting");
+    await formatting;
+    expect(controller.getView()).toMatchObject({ state: PENDING, refreshScheduled: true, automaticRefreshes: 0 });
+    const post = server.calls[1]!;
+    expect(post.path).toBe("/api/memories/7/recipe");
+    expect(post.method).toBe("POST");
+    expect(JSON.parse(post.body as string)).toStrictEqual({ expectedUpdatedAt: SAVED_AT });
+
+    timers.fire();
+    await settle();
+    expect(controller.getView()).toMatchObject({ state: READY, refreshScheduled: false });
+    expect(server.methods()).toEqual(["GET", "POST", "GET"]);
+  });
+
+  it("shows a card the format request answers as ready without refreshing", async () => {
+    const { server, timers, controller } = setup(script(() => json(200, reply(IDLE)), () => json(200, reply(READY))));
+    await controller.open(context());
+    await controller.format();
+    expect(controller.getView().state).toEqual(READY);
+    expect(timers.timers).toHaveLength(0);
+    expect(server.methods()).toEqual(["GET", "POST"]);
+  });
+
+  it("treats an inconsistent format reply as an error, not as work to retry", async () => {
+    const { server, timers, controller } = setup(script(() => json(200, reply(IDLE)), () => json(200, reply(PENDING))));
+    await controller.open(context());
+    await controller.format();
+    expect(controller.getView()).toMatchObject({ state: null, error: { problem: "bad_response", action: "read" } });
+    await settle();
+    expect(server.methods()).toEqual(["GET", "POST"]);
+    expect(timers.timers).toHaveLength(0);
+  });
+
+  it("suggests reopening the saved note on a version conflict, and doesn't retry", async () => {
+    const { server, timers, controller } = setup(
+      script(
+        () => json(200, reply(IDLE)),
+        () => json(409, { error: "changed", message: "This memory changed since it was opened. Reload it and try again." }),
+      ),
+    );
+    await controller.open(context());
+    await controller.format();
+    await settle();
+    expect(controller.getView()).toMatchObject({ state: null, error: { problem: "changed", action: "reopen" } });
+    expect(controller.getView().error!.message).toMatch(/Reopen the saved note/);
+    expect(server.methods()).toEqual(["GET", "POST"]);
+    expect(timers.timers).toHaveLength(0);
+    // With the error unresolved, Format isn't sent again.
+    await controller.format();
+    expect(server.methods()).toEqual(["GET", "POST"]);
+  });
+
+  it("never retries a format request automatically when offline; the retry is a read", async () => {
+    const { server, timers, controller } = setup(script(() => json(200, reply(IDLE)), offline, () => json(200, reply(PENDING))));
+    await controller.open(context());
+    await controller.format();
+    await settle();
+    expect(controller.getView()).toMatchObject({ state: IDLE, activity: "none", error: { problem: "offline", action: "read" } });
+    expect(timers.timers).toHaveLength(0);
+    await controller.format();
+    expect(server.methods()).toEqual(["GET", "POST"]);
+
+    // The read retry shows the server already took the request.
+    await controller.refresh();
+    expect(server.methods()).toEqual(["GET", "POST", "GET"]);
+    expect(controller.getView()).toMatchObject({ state: PENDING, error: null, refreshScheduled: true });
+  });
+
+  it("stops refreshing on a failed read and offers a read retry, never a POST", async () => {
+    for (const failure of [offline, () => json(503, { error: "recipe_unavailable", message: "x" }), () => json(500, { error: "error", message: "x" })]) {
+      const { server, timers, controller } = setup(script(() => json(200, reply(PENDING)), failure, () => json(200, reply(READY))));
+      await controller.open(context());
+      timers.fire();
+      await settle();
+      expect(controller.getView()).toMatchObject({ state: PENDING, activity: "none", refreshScheduled: false, error: { action: "read" } });
+      expect(timers.live()).toHaveLength(0);
+      await controller.refresh();
+      expect(controller.getView()).toMatchObject({ state: READY, error: null });
+      expect(server.methods()).toEqual(["GET", "GET", "GET"]);
+    }
+  });
+
+  it("keeps the normal 401 handling and stops refreshing", async () => {
+    const signedOut = vi.fn();
+    onUnauthorized(signedOut);
+    const { server, timers, controller } = setup(script(() => json(200, reply(PENDING)), () => json(401, { error: "unauthorized", message: "Please log in." })));
+    await controller.open(context());
+    timers.fire();
+    await settle();
+    expect(signedOut).toHaveBeenCalledTimes(1);
+    expect(controller.getView().error).toMatchObject({ problem: "signed_out", action: "none" });
+    expect(timers.live()).toHaveLength(0);
+    expect(server.methods()).toEqual(["GET", "GET"]);
+  });
+
+  it("refuses to format while a read runs or a card is pending or ready", async () => {
+    const first = deferred<Response>();
+    const { server, controller } = setup(script(() => first.promise, () => json(200, reply(READY))));
+    void controller.open(context());
+    await controller.format();
+    expect(server.methods()).toEqual(["GET"]);
+    first.resolve(json(200, reply(PENDING)));
+    await settle();
+    await controller.format();
+    expect(server.methods()).toEqual(["GET"]);
+    await controller.refresh();
+    await controller.format();
+    expect(server.methods()).toEqual(["GET", "GET"]);
+  });
+
+  it("starts over for a new saved version of the same memory", async () => {
+    const { server, controller } = setup((_call, index) => json(200, index === 0 ? reply(READY) : reply(IDLE, { updatedAt: SAVED_AT + 10 })));
+    await controller.open(context());
+    expect(controller.getView().state).toEqual(READY);
+    const opening = controller.open(context({ updatedAt: SAVED_AT + 10 }));
+    expect(controller.getView()).toMatchObject({ memoryId: MEMORY_ID, updatedAt: SAVED_AT + 10, state: null, activity: "reading" });
+    await opening;
+    expect(controller.getView()).toMatchObject({ updatedAt: SAVED_AT + 10, state: IDLE });
+    expect(server.calls.map((call) => call.path)).toEqual(["/api/memories/7/recipe", "/api/memories/7/recipe"]);
+  });
+
+  it("dispose clears the timer, aborts the read in flight and ignores its reply", async () => {
+    const late = deferred<Response>();
+    const { server, timers, controller } = setup(script(() => json(200, reply(PENDING)), () => late.promise));
+    const views: RecipeView[] = [];
+    controller.subscribe((view) => views.push(view));
+    await controller.open(context());
+    timers.fire();
+    expect(server.calls).toHaveLength(2);
+    controller.dispose();
+    expect(server.calls[1]!.init.signal?.aborted).toBe(true);
+    const seen = views.length;
+    late.resolve(json(200, reply(READY)));
+    await settle();
+    expect(views).toHaveLength(seen);
+    expect(controller.getView().state).toEqual(PENDING);
+    await controller.open(context());
+    await controller.refresh();
+    expect(server.calls).toHaveLength(2);
+    expect(timers.live()).toHaveLength(0);
+  });
+
+  it("uses the global timers by default, every 3 seconds, and clears them on dispose", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const server = fakeFetch(() => json(200, reply(PENDING)));
+    const controller = new RecipeController();
+    controllers.push(controller);
+    await controller.open(context());
+    expect(server.calls).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(RECIPE_REFRESH_INTERVAL_MS - 1);
+    expect(server.calls).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(server.calls).toHaveLength(2);
+    expect(vi.getTimerCount()).toBe(0);
+    controller.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(server.calls[1]!.init.signal?.aborted).toBe(true);
+  });
+});

@@ -251,6 +251,23 @@ export const relatedMemories = async (id: number, signal?: AbortSignal): Promise
   return { results: normalizeList(response?.results) };
 };
 
+/**
+ * A memory's recipe card state, read together with its saved `updatedAt`. A pure read: it never asks for a card, so it
+ * works with Claude off. Always fetched fresh (no-store). Session only. The reply is returned unchecked; validate it
+ * with `parseRecipeResponse` (web/src/lib/recipe.ts) before showing anything.
+ */
+export const getRecipe = (memoryId: number, signal?: AbortSignal): Promise<unknown> =>
+  api<unknown>(`/api/memories/${memoryId}/recipe`, { cache: "no-store", signal });
+
+/**
+ * Format recipe: asks for a card of the saved note, only while its saved version is still `expectedUpdatedAt`. Sends
+ * nothing else (no draft, body, keywords or photos): the server reads the saved note. Answers 202 while pending and 200
+ * once ready. Session only, and never retried here. The reply is returned unchecked with its status; validate it with
+ * `parseFormatReply` (web/src/lib/recipe.ts).
+ */
+export const formatRecipe = (memoryId: number, expectedUpdatedAt: number, signal?: AbortSignal): Promise<{ status: number; data: unknown }> =>
+  apiWithStatus<unknown>(`/api/memories/${memoryId}/recipe`, { method: "POST", json: { expectedUpdatedAt }, signal });
+
 export const updateMemory = async (id: number, patch: { body?: string; archived?: boolean; category?: Category; pinned?: boolean; customKeywords?: string[] }) =>
   normalizeMemory(await api<Memory>(`/api/memories/${id}`, { method: "PATCH", json: patch }));
 
