@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
-import type { KeywordUsage, Memory } from "../../../shared/types";
+import { flushSync } from "react-dom";
+import type { KeywordUsage, MeResponse, Memory } from "../../../shared/types";
 import { errorMessage, updateMemory } from "../api";
 import {
   DRAFT_TEXT_KEY,
@@ -15,6 +16,7 @@ import { preparePhoto, type PreparedPhoto } from "../lib/images";
 import { keywordKey } from "../../../shared/keywords";
 import { applyKeywordInput, pendingKeywordError, type PillInput } from "../lib/keywords";
 import { canEditHeld, getOutbox, useOutbox, type OutboxItem, type Resolution } from "../lib/outbox";
+import { recipeCaptureModel } from "../lib/recipe";
 import { AlreadySaved } from "./AlreadySaved";
 import { CheckIcon, CloseIcon } from "./icons";
 import { KeywordPills } from "./KeywordPills";
@@ -42,6 +44,7 @@ export function RememberTab({
   refreshKey,
   vocabulary,
   vocabularyError,
+  me,
   onOpen,
   onChanged,
 }: {
@@ -49,6 +52,8 @@ export function RememberTab({
   refreshKey: number;
   vocabulary: readonly KeywordUsage[];
   vocabularyError: string | null;
+  /** The session's `/api/me` response, or null when it couldn't be read (offline at start). */
+  me: MeResponse | null;
   onOpen: (memory: Memory) => void;
   onChanged: () => void;
 }) {
@@ -77,6 +82,8 @@ export function RememberTab({
   });
   useAutosize(inputRef, draft, 112);
   const keywordError = pendingKeywordError(pills.keywords, pills.input);
+  const recipeHintRef = useRef<HTMLParagraphElement>(null);
+  const recipe = recipeCaptureModel({ me, body: draft, hasPhotos: photos.length + preparing > 0, pills, saving });
 
   useEffect(() => {
     if (draft) localStorage.setItem(DRAFT_TEXT_KEY, draft);
@@ -225,6 +232,17 @@ export function RememberTab({
     setPills(next);
   }
 
+  /**
+   * "+ Recipe": appends one ordinary Recipe pill through the normal pill change, so a save in flight sees it like any
+   * other selection. Never submits the form or sends anything. Focus moves to the explanation that replaces the button.
+   */
+  function addRecipe() {
+    const next = recipeCaptureModel({ me, body: draft, hasPhotos: photos.length + preparing > 0, pills: pillsRef.current, saving }).quickAdd;
+    if (!next) return;
+    flushSync(() => changePills(next));
+    recipeHintRef.current?.focus();
+  }
+
   async function setOutdated(memoryId: number, archived: boolean) {
     setMarking(true);
     try {
@@ -343,12 +361,35 @@ export function RememberTab({
             vocabulary={vocabulary}
             vocabularyError={vocabularyError}
           />
+          {recipe.quickAdd && (
+            <button
+              type="button"
+              onClick={addRecipe}
+              className="mt-2 inline-flex min-h-11 items-center rounded-full bg-stone-100 px-4 text-sm font-semibold text-stone-800 hover:bg-stone-200 dark:bg-stone-800 dark:text-stone-100 dark:hover:bg-stone-700"
+            >
+              <span className="sr-only">Add the keyword </span>
+              <span aria-hidden="true">+&nbsp;</span>Recipe
+            </button>
+          )}
+          <div aria-live="polite">
+            {recipe.hint && (
+              <p
+                id="remember-recipe-hint"
+                ref={recipeHintRef}
+                tabIndex={-1}
+                className="mt-2 text-sm leading-relaxed text-stone-600 outline-none dark:text-stone-300"
+              >
+                {recipe.hint}
+              </p>
+            )}
+          </div>
         </div>
         <div className="flex items-center justify-between gap-2 border-t border-stone-100 px-2 py-2 dark:border-stone-800">
           <PhotoButton onFiles={(files) => void addFiles(files)} disabled={photos.length + preparing >= MAX_PHOTOS} />
           <button
             type="submit"
             disabled={!canSave}
+            aria-describedby={recipe.hint ? "remember-recipe-hint" : undefined}
             className="rounded-full bg-indigo-700 px-6 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-800 disabled:bg-stone-300 disabled:text-stone-500 dark:disabled:bg-stone-800 dark:disabled:text-stone-500"
           >
             {saving ? "Saving…" : "Save"}

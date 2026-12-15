@@ -1,5 +1,6 @@
 import type { Category, KeywordRenameResult, KeywordUsage, Memory, Photo, ReconcileResponse } from "../../shared/types.js";
 import { keywordKey, keywordsError, normalizeKeywords } from "../../shared/keywords.js";
+import { hasRecipeKeyword } from "../../shared/recipe.js";
 import { isCategory } from "../../shared/types.js";
 import type { DB } from "./db.js";
 import { badRequest, notFound, tooLarge } from "./errors.js";
@@ -11,6 +12,7 @@ import {
   type PhotoStore,
   type StoredPhotoFiles,
 } from "./photos.js";
+import { smartTagKindForKeyword, SmartTagStore } from "./smartTags.js";
 
 export const MAX_BODY_LENGTH = 10_000;
 const EARLIEST_CREATED_AT = Date.UTC(2000, 0, 1);
@@ -28,6 +30,16 @@ export interface CreateMemoryInput {
   photos?: PhotoUpload[];
   /** Saved in the same transaction as the body and photos. Older clients omit it: no keywords. */
   customKeywords?: string[];
+}
+
+/** How the server handles a capture. Never read from the client's payload. */
+export interface CreateMemoryOptions {
+  /**
+   * Off by default. When on, a new memory with saved text and the Recipe custom keyword gets one pending recipe
+   * request, committed in the same transaction as the memory, its keywords and its receipt. A retried `clientId`
+   * never gets one.
+   */
+  requestRecipe?: boolean;
 }
 
 export interface UpdateMemoryInput {
@@ -158,19 +170,33 @@ function parseCursor(cursor: string): [number, number] {
 /** Owns memory rows and their photo files. Listeners run after every change (search indexing, AI tagging). */
 export class MemoryStore {
   private readonly listeners: ChangeListener[] = [];
+  /**
+   * Smart Tag requests and results. A new capture may queue one; edits only ever clear or cancel them, in the same
+   * transaction as the edit, and never start or restart work.
+   */
+  readonly smartTags: SmartTagStore;
 
   constructor(
     readonly db: DB,
     readonly photos: PhotoStore,
     private readonly now: () => number = Date.now,
     private readonly log: (message: string, error?: unknown) => void = console.error,
-  ) {}
+  ) {
+    this.smartTags = new SmartTagStore(db, now);
+  }
 
   onChange(listener: ChangeListener): void {
     this.listeners.push(listener);
   }
 
-  async create(input: CreateMemoryInput): Promise<{ memory: Memory; created: boolean }> {
+  /**
+   * Saves a new capture. `options` come from the server, never from the client's payload. A retry of a `clientId`
+   * that already arrived returns that memory as it is: nothing is created, replaced or requested.
+   */
+  async create(
+    input: CreateMemoryInput,
+    options: CreateMemoryOptions = {},
+  ): Promise<{ memory: Memory; created: boolean }> {
     const body = normalizeBody(input.body);
     const uploads = input.photos ?? [];
     if (body.length > MAX_BODY_LENGTH) throw badRequest(`Keep memories under ${MAX_BODY_LENGTH} characters.`);
@@ -205,7 +231,11 @@ export class MemoryStore {
             .prepare(`INSERT INTO capture_receipts (client_id, memory_id, custom_keywords, received_at) VALUES (?, ?, ?, ?)`)
             .run(clientId, id, JSON.stringify(keywords), now);
         }
-        return { id, photoIds: this.insertPhotoRows(id, stored, now) };
+        const photoIds = this.insertPhotoRows(id, stored, now);
+        // Only saved text the user tagged Recipe qualifies: a photo by itself, a caption, an automatic tag or the word
+        // in the note never does. Committed or rolled back together with everything above.
+        if (options.requestRecipe && body && hasRecipeKeyword(keywords)) this.smartTags.request(id, "recipe");
+        return { id, photoIds };
       })();
     } catch (error) {
       await this.photos.remove(stored.flatMap((files) => [files.file, files.thumb]));
@@ -326,7 +356,12 @@ export class MemoryStore {
     params.push(now);
     this.db.transaction(() => {
       this.db.prepare(`UPDATE memories SET ${sets.join(", ")} WHERE id = ?`).run(...params, id);
+      // Losing a processor's keyword clears its work here. Nothing in an update ever starts or restarts work.
       if (keywords) this.syncKeywordRows(id, keywords, now);
+      // Every processor reads the note: new text drops each request and result made from the old text.
+      if (bodyChanged) this.smartTags.clear(id);
+      // An outdated memory gets no new results; a finished card stays readable.
+      if (input.archived === true) this.smartTags.cancelPending(id);
     })();
     await this.emit({ kind: "updated", id, bodyChanged });
     return this.require(id);
@@ -431,7 +466,9 @@ export class MemoryStore {
    * to a keyword that already exists merges the two; a recall that had both keeps the target at its own position.
    * `to` becomes the display spelling on every recall carrying the resulting keyword. Assignment times are kept (a
    * rename is not a new assignment): where a recall had both, the later non-null time wins. Only recalls whose saved
-   * keyword list text changes get a new `updated_at` and a change event; nothing is enriched or re-embedded.
+   * keyword list text changes get a new `updated_at` and a change event; nothing is enriched or re-embedded. A recall
+   * that loses a Smart Tag processor's keyword loses that processor's request and result in the same transaction;
+   * nothing is ever requested.
    */
   async renameKeyword(from: string, to: string): Promise<KeywordRenameResult> {
     const fromKey = keywordKey(from);
@@ -473,6 +510,9 @@ export class MemoryStore {
         `UPDATE memory_keywords SET label = ?, assigned_at = ? WHERE memory_id = ? AND keyword = ?`,
       );
       const remove = this.db.prepare(`DELETE FROM memory_keywords WHERE memory_id = ? AND keyword = ?`);
+      // Renamed or merged away, the old keyword's processor loses its keyword on every recall that had it. A respelling
+      // keeps the key, and renaming or merging into a processor's keyword never requests anything.
+      const lostKind = toKey !== fromKey ? smartTagKindForKeyword(fromKey) : null;
 
       const changed: number[] = [];
       let relabeled = 0;
@@ -503,6 +543,7 @@ export class MemoryStore {
           rekey.run(toKey, label, memoryId, fromKey);
           relabeled++;
         }
+        if (lostKind && entry.from !== undefined) this.smartTags.clear(memoryId, lostKind);
       }
 
       const status: KeywordRenameResult["status"] =
@@ -752,7 +793,8 @@ export class MemoryStore {
   /**
    * Keeps the keyword assignment rows equal to the saved list. Only keywords new to this recall get a fresh
    * assignment time; kept keywords keep theirs (a respelling is not a new assignment), removed ones are dropped.
-   * Must run inside the transaction that writes `custom_keywords`.
+   * Removing a keyword that selects a Smart Tag processor clears that processor's request and result; adding one
+   * never requests anything. Must run inside the transaction that writes `custom_keywords`.
    */
   private syncKeywordRows(memoryId: number, keywords: string[], now: number): void {
     const existing = new Map(
@@ -767,7 +809,12 @@ export class MemoryStore {
     const insert = this.db.prepare(
       `INSERT INTO memory_keywords (memory_id, keyword, label, assigned_at) VALUES (?, ?, ?, ?)`,
     );
-    for (const key of existing.keys()) if (!next.has(key)) remove.run(memoryId, key);
+    for (const key of existing.keys()) {
+      if (next.has(key)) continue;
+      remove.run(memoryId, key);
+      const kind = smartTagKindForKeyword(key);
+      if (kind) this.smartTags.clear(memoryId, kind);
+    }
     for (const [key, label] of next) {
       const previous = existing.get(key);
       if (previous === undefined) insert.run(memoryId, key, label, now);

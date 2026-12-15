@@ -6,6 +6,7 @@ import { HTTPException } from "hono/http-exception";
 import { secureHeaders } from "hono/secure-headers";
 import { z } from "zod";
 import { KEYWORD_CAPTURE_CAPABILITY, KEYWORD_RENAME_CAPABILITY } from "../../shared/keywords.js";
+import { hasRecipeKeyword, RECIPE_CAPABILITY, wantsRecipeCard, type RecipeResponse } from "../../shared/recipe.js";
 import {
   CATEGORIES,
   PHOTO_TEXT_CAPABILITY,
@@ -32,11 +33,13 @@ import { isValidTimeZone, type Config } from "./config.js";
 import type { Enricher } from "./enrich.js";
 import { badRequest, HttpError, notFound, tooLarge } from "./errors.js";
 import { exportFileName, exportZip } from "./export.js";
-import type { MemoryStore, PhotoUpload } from "./memories.js";
+import { parseTags, type MemoryRow, type MemoryStore, type PhotoUpload } from "./memories.js";
 import { verifyPassword } from "./password.js";
 import { MAX_PHOTO_BYTES, MAX_THUMB_BYTES } from "./photos.js";
 import type { SearchIndex } from "./search.js";
 import { SettingsStore } from "./settings.js";
+import type { SmartTagRejection } from "./smartTags.js";
+import type { SmartTagWorker } from "./smartTagWorker.js";
 import { staticFiles } from "./static.js";
 import { TokenStore } from "./tokens.js";
 
@@ -51,6 +54,11 @@ export interface AppDeps {
   usage?: UsageLog;
   /** Background tagging and photo captions; null when Claude is off. */
   enricher?: Pick<Enricher, "sweep"> | null;
+  /**
+   * Formats notes tagged Recipe into recipe cards in the background; null when Claude is off. The app only wakes it
+   * after committing new work, and never waits for it.
+   */
+  recipeWorker?: Pick<SmartTagWorker, "kick"> | null;
   settings?: SettingsStore;
   tokens?: TokenStore;
   limiter?: LoginLimiter;
@@ -90,6 +98,8 @@ const reconcileBody = z
   })
   .strict();
 const keywordRenameBody = z.object({ from: z.string().max(1000), to: z.string().max(1000) }).strict();
+/** The recall's `updatedAt` the device is showing. The note and its keywords are always read from what is saved. */
+const recipeBody = z.object({ expectedUpdatedAt: z.number().int().nonnegative() }).strict();
 const keywordParam = z.string().max(200).optional();
 const updateBody = z
   .object({
@@ -223,6 +233,38 @@ function requestLog(log: (line: string) => void): MiddlewareHandler {
   };
 }
 
+/** Why a recipe card can't be requested for a saved note, in words the app can show. */
+const RECIPE_REJECTIONS: Record<Exclude<SmartTagRejection, "missing">, { code: string; message: string }> = {
+  outdated: { code: "outdated", message: "This memory is marked outdated. Restore it to format the recipe." },
+  untagged: { code: "untagged", message: "Add the Recipe keyword and save to format this note as a recipe." },
+  bodyless: { code: "empty_note", message: "This memory has no text to format as a recipe." },
+};
+
+/**
+ * Why a saved memory can't have a recipe card requested, checked in the same order as the Smart Tag store does, or
+ * null. Reads the saved row only, so it decides without Claude and without writing anything.
+ */
+function recipeIneligibility(row: MemoryRow): Exclude<SmartTagRejection, "missing"> | null {
+  if (row.archived_at !== null) return "outdated";
+  if (!hasRecipeKeyword(parseTags(row.custom_keywords))) return "untagged";
+  if (!row.body.trim()) return "bodyless";
+  return null;
+}
+
+function recipeRejection(reason: SmartTagRejection): HttpError {
+  if (reason === "missing") return notFound();
+  const { code, message } = RECIPE_REJECTIONS[reason];
+  return new HttpError(409, code, message);
+}
+
+function recipeChanged(): HttpError {
+  return new HttpError(409, "changed", "This memory changed since it was opened. Reload it and try again.");
+}
+
+function recipeUnavailable(): HttpError {
+  return new HttpError(503, "recipe_unavailable", "Formatting recipes isn't available on this server right now.");
+}
+
 const uploadLimit = bodyLimit({
   maxSize: MAX_UPLOAD_BYTES,
   onError: (c) => c.json({ error: "too_large", message: "That upload is too large." }, 413),
@@ -238,6 +280,15 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
   const settings = deps.settings ?? new SettingsStore(store.db);
   const tokens = deps.tokens ?? new TokenStore(store.db, now);
   const asker = new AskService({ store, search, llm, usage, now, log });
+  const recipeWorker = llm ? (deps.recipeWorker ?? null) : null;
+  /** Wakes the recipe worker after a commit. A failure only delays the work: it stays pending for the next sweep. */
+  const kickRecipes = (): void => {
+    try {
+      recipeWorker?.kick();
+    } catch {
+      log("Couldn't wake the recipe worker; pending recipe cards wait for its next sweep.");
+    }
+  };
   const app = new Hono<AppEnv>();
   const timeZoneOr = (...choices: (string | null | undefined)[]) =>
     choices.find((timeZone) => timeZone && isValidTimeZone(timeZone)) ?? config.timeZone;
@@ -246,7 +297,8 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
     model: llm?.model ?? null,
     photoCaptions: llm !== null && settings.photoCaptions(),
     counts: store.counts(),
-    capabilities: [KEYWORD_CAPTURE_CAPABILITY, KEYWORD_RENAME_CAPABILITY, PHOTO_TEXT_CAPABILITY],
+    // Recipe reads work with Claude off too; `aiEnabled` says whether new cards can be made.
+    capabilities: [KEYWORD_CAPTURE_CAPABILITY, KEYWORD_RENAME_CAPABILITY, PHOTO_TEXT_CAPABILITY, RECIPE_CAPABILITY],
     photoText: { unread: store.countPhotosWithoutText(), requested: settings.readSavedPhotoText() },
   });
 
@@ -403,7 +455,11 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
         customKeywords: json.customKeywords ?? [],
       };
     }
-    const { memory, created } = await store.create(input);
+    // Decided by the server alone: nothing in the payload can turn recipe requests on.
+    const requestRecipe = recipeWorker !== null;
+    const { memory, created } = await store.create(input, { requestRecipe });
+    // The request was committed with the memory; wake the worker without waiting for the card.
+    if (requestRecipe && created && memory.body && wantsRecipeCard(memory)) kickRecipes();
     return c.json(memory, created ? 201 : 200);
   });
 
@@ -447,6 +503,65 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
   app.get("/api/memories/:id/related", async (c) => {
     const results = await search.related(store, parseId(c.req.param("id")));
     return c.json({ results } satisfies SearchResponse);
+  });
+
+  /** The card state with the saved version of the memory it belongs to. Reads only: never writes or wakes anything. */
+  const recipeResponse = (memoryId: number, updatedAt: number): RecipeResponse => ({
+    memoryId,
+    updatedAt,
+    state: store.smartTags.recipeState(memoryId),
+  });
+
+  /**
+   * The memory's recipe card state. A pure read: it never requests, retries or wakes anything, and a ready card stays
+   * readable with Claude off and on a memory marked outdated. Session only: not a Siri key route.
+   */
+  app.get("/api/memories/:id/recipe", (c) => {
+    const id = parseId(c.req.param("id"));
+    const row = store.getRow(id);
+    if (!row) throw notFound();
+    c.header("Cache-Control", "no-store");
+    return c.json(recipeResponse(id, row.updated_at));
+  });
+
+  /**
+   * Format recipe: asks for a card of the saved note, only while it is still the version the user is looking at
+   * (`expectedUpdatedAt`). Queues one when there is none, or retries a failed one, in one transaction; a pending or
+   * ready card is left as it is. The note and its keywords are read from what is saved. Answers 202 while pending and
+   * 200 once ready, and never waits for Claude. A card that is already ready is answered without Claude, so with
+   * Claude off only new or retried work is unavailable. Session only: not a Siri key route.
+   */
+  app.post("/api/memories/:id/recipe", async (c) => {
+    const id = parseId(c.req.param("id"));
+    const { expectedUpdatedAt } = parseWith(recipeBody, await readJson(c));
+    const response = store.db.transaction((): RecipeResponse => {
+      const row = store.getRow(id);
+      if (!row) throw notFound();
+      if (row.updated_at !== expectedUpdatedAt) throw recipeChanged();
+      const ineligible = recipeIneligibility(row);
+      if (ineligible) throw recipeRejection(ineligible);
+      if (!recipeWorker) {
+        // Nothing to make: a ready card for this saved note is the answer. Anything else needs processing.
+        const current = recipeResponse(id, row.updated_at);
+        if (current.state.status === "ready") return current;
+        throw recipeUnavailable();
+      }
+      const result = store.smartTags.request(id, "recipe", { retry: true });
+      if (result.status === "rejected") throw recipeRejection(result.reason);
+      return recipeResponse(id, row.updated_at);
+    })();
+    c.header("Cache-Control", "no-store");
+    switch (response.state.status) {
+      case "pending":
+        // Committed: wake the worker now. Kicking again for work already pending never sends it twice.
+        kickRecipes();
+        return c.json(response, 202);
+      case "ready":
+        return c.json(response, 200);
+      default:
+        // Only a row this server can't process (a newer app's format) is left neither pending nor ready.
+        throw recipeUnavailable();
+    }
   });
 
   app.patch("/api/memories/:id", async (c) => {

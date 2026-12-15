@@ -161,6 +161,7 @@ export default function App() {
             refreshKey={refreshKey}
             vocabulary={vocabulary}
             vocabularyError={vocabularyError}
+            me={me}
             onOpen={setOpenMemory}
             onChanged={changed}
           />
@@ -188,6 +189,7 @@ export default function App() {
           onBrowseKeyword={browseKeyword}
           vocabulary={vocabulary}
           vocabularyError={vocabularyError}
+          me={me}
           onDeleted={() => {
             setOpenMemory(null);
             changed();

@@ -11,6 +11,7 @@ import { MemoryStore } from "./memories.js";
 import { PhotoStore } from "./photos.js";
 import { SearchIndex } from "./search.js";
 import { SettingsStore } from "./settings.js";
+import { SmartTagWorker } from "./smartTagWorker.js";
 import { TokenStore } from "./tokens.js";
 
 if (process.env.NODE_ENV !== "production") {
@@ -49,8 +50,11 @@ const enricher = llm
   : null;
 enricher?.attach();
 enricher?.start();
+// Recipe cards for notes tagged Recipe, from the same database and usage log. Without a key there is no worker.
+const recipeWorker = llm ? new SmartTagWorker({ smartTags: store.smartTags, llm, usage }) : null;
+recipeWorker?.start();
 
-const app = createApp({ config, store, search, llm, usage, enricher, settings, tokens });
+const app = createApp({ config, store, search, llm, usage, enricher, recipeWorker, settings, tokens });
 
 const server = serve({ fetch: app.fetch, port: config.port }, (info) => {
   console.log(`Recall is listening on http://localhost:${info.port}`);
@@ -68,6 +72,8 @@ search
 function shutdown(signal: string): void {
   console.log(`${signal} received, shutting down.`);
   enricher?.stop();
+  // Before the database closes: a call still under way then saves nothing, and its request stays pending.
+  recipeWorker?.stop();
   server.close(() => {
     db.close();
     process.exit(0);
