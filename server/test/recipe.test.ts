@@ -22,6 +22,7 @@ import {
   isVerbatimExcerpt,
   MAX_RECIPE_SOURCE_LENGTH,
   parseRecipeReply,
+  RECIPE_LINE_PROMPT,
   RECIPE_MAX_TOKENS,
   RECIPE_PROMPT,
   RECIPE_SCHEMA,
@@ -412,6 +413,76 @@ describe("the recipe request", () => {
     expect(llm.lastContent).toBe(PIE);
     const state: RecipeState = parseRecipeReply(result, PIE);
     expect(state).toStrictEqual({ status: "ready", card: PIE_CARD });
+  });
+});
+
+describe("recipes with name-first ingredient lists", () => {
+  const lines = [
+    "Winter stew",
+    "Serves 4–6",
+    "Base",
+    "Stock: 5–7 cups",
+    "(Start with 5 cups)",
+    "Potatoes: 2 large, diced",
+    "• Oil: ½ tbsp",
+    "Finish",
+    "Oil: ½ tbsp",
+    "1. Heat the oil and add the potatoes",
+    "2) Stir in the stock",
+    "Simmer for 25 minutes",
+  ];
+  const source = " \r\n" + lines.join("\r\n \r\n") + "\r\n";
+  const selection = {
+    isRecipe: true, title: 1, servings: "4–6", prepTime: "", cookTime: "25 minutes",
+    ingredients: [4, 6, 7, 9], steps: [10, 11, 12], notes: [5],
+  };
+
+  it("asks for line numbers without placing personal text in the schema or system prompt", () => {
+    const request = buildRecipeRequest(source);
+    expect(request.system).toBe(RECIPE_LINE_PROMPT);
+    expect(request.content).toBe(JSON.stringify(lines.map((line, index) => [index + 1, line])));
+    expect(JSON.stringify([request.schema, request.system])).not.toContain("Winter stew");
+    expect(request.schema).toMatchObject({
+      additionalProperties: false,
+      properties: { title: { type: "integer" }, ingredients: { type: "array", items: { type: "integer" } } },
+    });
+  });
+
+  it("keeps the original order, quantities, duplicate lines and unpunctuated steps", () => {
+    expect(parseRecipeReply(reply(selection), source)).toStrictEqual({
+      status: "ready",
+      card: {
+        title: "Winter stew", servings: "4–6", prepTime: "", cookTime: "25 minutes",
+        ingredients: ["Stock: 5–7 cups", "Potatoes: 2 large, diced", "Oil: ½ tbsp", "Oil: ½ tbsp"],
+        steps: ["Heat the oil and add the potatoes", "Stir in the stock", "Simmer for 25 minutes"],
+        notes: ["(Start with 5 cups)"],
+      },
+    });
+  });
+
+  it("requires valid, distinct, ordered references and verbatim scalar fields", () => {
+    for (const invalid of [
+      { title: -1 }, { title: "Winter stew" }, { title: 4 }, { title: null },
+      { ingredients: [0] }, { ingredients: [4, 4] }, { ingredients: [7, 4] }, { ingredients: [4, 6.5] },
+      { steps: [13] }, { steps: [4] }, { steps: ["10"] }, { steps: ["Stir in the stock."] },
+      { notes: [11] }, { notes: null }, { servings: "6" }, { cookTime: "20 minutes" }, { extra: [] },
+    ]) {
+      expect(parseRecipeReply(reply({ ...selection, ...invalid }), source)).toStrictEqual(INVALID_REPLY);
+    }
+    expect(parseRecipeReply(reply(selection, "max_tokens"), source)).toStrictEqual(INVALID_REPLY);
+    expect(parseRecipeReply(reply(selection), DENSE)).toStrictEqual(INVALID_REPLY);
+  });
+
+  it("recognizes non-recipes and accepts a missing title without guessing one", () => {
+    expect(parseRecipeReply(reply({ ...NEGATIVE, title: 0 }), source)).toStrictEqual(NOT_RECIPE);
+    expect(parseRecipeReply(reply({ ...NEGATIVE, title: 1 }), source)).toStrictEqual(INVALID_REPLY);
+    expect(parseRecipeReply(reply({ ...selection, title: 0 }), source)).toMatchObject({ status: "ready", card: { title: "" } });
+  });
+
+  it("keeps prose, metadata and multi-ingredient paragraphs on the excerpt path", () => {
+    for (const note of [PIE, DENSE, CHILI, "Serves: 4\nPrep time: 5 min\nCook time: 20 min\n" + PIE]) {
+      expect(buildRecipeRequest(note)).toMatchObject({ system: RECIPE_PROMPT, content: note, schema: RECIPE_SCHEMA });
+    }
   });
 });
 

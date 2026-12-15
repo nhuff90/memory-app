@@ -297,7 +297,7 @@ describe("recipeFailureMessage", () => {
     const messages = ["not_recipe", "invalid_reply", "unavailable"].map(recipeFailureMessage);
     expect(new Set(messages).size).toBe(3);
     expect(messages[0]).toMatch(/ingredients and steps/);
-    expect(messages[1]).toMatch(/couldn't turn this note into a recipe card/);
+    expect(messages[1]).toMatch(/try again without editing/i);
     expect(messages[2]).toMatch(/temporarily unavailable/);
   });
 
@@ -1069,14 +1069,14 @@ describe("recipePanelModel", () => {
     });
   });
 
-  it("shows a failed job's safe reason with Try again and how to correct the original", () => {
+  it("offers a retry without telling the user to edit a correct note after a formatter failure", () => {
     for (const reason of ["not_recipe", "invalid_reply", "unavailable"] as const) {
       expect(model({ view: view({ state: { status: "failed", reason } }) })).toEqual({
         card: null,
         status: null,
         progress: false,
         problem: recipeFailureMessage(reason),
-        hints: [RECIPE_PANEL_TEXT.correctFailed],
+        hints: [],
         format: { label: "Try again", disabled: false },
         checkAgain: null,
         reopen: false,

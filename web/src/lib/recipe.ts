@@ -74,7 +74,7 @@ export function parseFormatReply(reply: { status: number; data: unknown }, memor
 
 const FAILURE_MESSAGES: Record<RecipeFailureReason, string> = {
   not_recipe: "This note doesn't have enough recipe text for a card yet. Add the ingredients and steps, save, then format it again.",
-  invalid_reply: "Recall couldn't turn this note into a recipe card. You can try formatting it again.",
+  invalid_reply: "Recall couldn't verify the formatted card against your note. You can try again without editing it.",
   unavailable: "Recipe formatting was temporarily unavailable. Try formatting it again in a little while.",
 };
 
@@ -568,7 +568,6 @@ export const RECIPE_PANEL_TEXT = {
   saveFirst: "Save your changes first. Format recipe uses the saved note.",
   savedCard: "This card shows the saved note, not your unsaved changes.",
   correct: "Something wrong? Correct the original note below, save it, then choose Format recipe again.",
-  correctFailed: "To fix it, correct the original note below and save it, then try again.",
 } as const;
 
 export interface RecipePanelInput {
@@ -692,8 +691,8 @@ export function recipePanelModel({ me, memory, view, dirty, busy }: RecipePanelI
     }
     const hint = blockerHint(blocker, memory);
     if (hint) model.hints.push(hint);
-    else if (blocker === null || blocker === "busy") {
-      model.hints.push(state.status === "failed" ? RECIPE_PANEL_TEXT.correctFailed : RECIPE_PANEL_TEXT.intro);
+    else if (state.status !== "failed" && (blocker === null || blocker === "busy")) {
+      model.hints.push(RECIPE_PANEL_TEXT.intro);
     }
   }
   // A card on screen while editing describes what is saved, not the draft.

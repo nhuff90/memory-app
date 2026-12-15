@@ -172,6 +172,35 @@ function expectSafeLogs(...secrets: string[]): void {
 }
 
 describe("formatting pending recipes in the background", () => {
+  it("can retry a previously rejected labelled recipe without an edit or an automatic second request", async () => {
+    setup();
+    const body = "Garden soup\nStock: 5–7 cups\nPeas: 2 cups\nSalt: ½ tsp\nSimmer gently";
+    const request = buildRecipeRequest(body);
+    const id = await capture(body);
+    const before = c().store.require(id);
+    answers.set(String(request.content), { json: null });
+    await drain();
+    expect(state(id)).toEqual({ status: "failed", reason: "invalid_reply" });
+    await drain();
+    expect(claude().requests).toEqual([request]);
+    answers.set(String(request.content), {
+      json: { isRecipe: true, title: 1, servings: "", prepTime: "", cookTime: "", ingredients: [2, 3, 4], steps: [5], notes: [] },
+    });
+    expect(smart().request(id, "recipe", { retry: true })).toMatchObject({ status: "requested" });
+    await drain();
+    expect(state(id)).toEqual({
+      status: "ready",
+      card: {
+        title: "Garden soup", servings: "", prepTime: "", cookTime: "",
+        ingredients: ["Stock: 5–7 cups", "Peas: 2 cups", "Salt: ½ tsp"], steps: ["Simmer gently"], notes: [],
+      },
+    });
+    expect(c().store.require(id)).toEqual(before);
+    expect(claude().requests).toEqual([request, request]);
+    expect(usageRows()).toHaveLength(2);
+    expectSafeLogs("Garden soup", "Peas: 2 cups", String(request.content));
+  });
+
   it("drains a request already pending at startup, sending only the saved note, once", async () => {
     setup();
     const id = await capture(PANCAKES);
