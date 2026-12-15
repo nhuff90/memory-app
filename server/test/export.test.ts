@@ -179,6 +179,37 @@ async function download(api: Api, query = ""): Promise<{ files: Record<string, U
 }
 
 describe("recipe cards in the export", () => {
+  it("labels times once and restores the note's ingredient headings without changing the original or JSON card", async () => {
+    ctx = makeContext();
+    const api = client(ctx.app, await login(ctx.app));
+    const body = [
+      "Pie. Prep time: 20 minutes. Cook time: 35–40 minutes.",
+      "Crust: 1 cup flour, 1 egg.",
+      "Filling & *extras*: 3 apples, 1 egg.",
+      "Bake until golden.",
+    ].join("\n");
+    const card: RecipeCard = {
+      title: "Pie",
+      servings: "",
+      prepTime: "Prep time: 20 minutes",
+      cookTime: "Cook time: 35–40 minutes",
+      ingredients: ["1 cup flour", "1 egg", "3 apples", "1 egg"],
+      steps: ["Bake until golden."],
+      notes: [],
+    };
+    const memory = await recipeMemory(api, body);
+    finishRecipe(memory.id, { status: "ready", card });
+    const { json, markdown } = await download(api);
+    expect(JSON.parse(json).memories[0]).toMatchObject({ body, recipe: card });
+    expect(markdown).toContain(body);
+    expect(markdown.split("### Formatted recipe\n\n")[1]).toBe(
+      "Title: Pie\n\nPrep time: 20 minutes\n\nCook time: 35–40 minutes\n\nIngredients:\n\n" +
+      "**Crust**\n\n- 1 cup flour\n- 1 egg\n\n**Filling & \\*extras\\***\n\n- 3 apples\n- 1 egg\n\n" +
+      "Steps:\n\n1. Bake until golden.\n",
+    );
+    expect(ctx.store.smartTags.recipeState(memory.id)).toEqual({ status: "ready", card });
+  });
+
   it("adds current cards to both files after the untouched note, from one read-only snapshot", async () => {
     ctx = makeContext();
     const api = client(ctx.app, await login(ctx.app));

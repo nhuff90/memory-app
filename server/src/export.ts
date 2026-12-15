@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { Readable } from "node:stream";
 import { ZipArchive, type ZipEntryData } from "archiver";
 import type { RecipeCard } from "../../shared/recipe.js";
+import { ingredientGroups, recipeDetails } from "../../shared/recipePresentation.js";
 import { CATEGORY_LABELS, type Memory } from "../../shared/types.js";
 import type { MemoryStore } from "./memories.js";
 
@@ -102,21 +103,16 @@ function literalLines(text: string): string[] {
  * A finished recipe card as its own section: the details it has, bulleted ingredients, numbered steps and any notes,
  * in that order. A value spanning lines continues inside its own line or list item.
  */
-function recipeSection(card: RecipeCard): string[] {
+function recipeSection(card: RecipeCard, body: string): string[] {
   const lines = ["### Formatted recipe", ""];
-  const details: [string, string][] = [
-    ["Title", card.title],
-    ["Yield", card.servings],
-    ["Prep time", card.prepTime],
-    ["Cook time", card.cookTime],
-  ];
+  const details: [string, string][] = [["Title", card.title], ...recipeDetails(card)];
   for (const [label, value] of details) {
     const text = literalLines(value);
     if (text.length) lines.push(`${label}: ${text.join("\n")}`, "");
   }
-  const list = (heading: string, entries: string[], marker: (index: number) => string) => {
+  const list = (heading: string | null, entries: string[], marker: (index: number) => string) => {
     if (entries.length === 0) return;
-    lines.push(`${heading}:`, "");
+    if (heading) lines.push(`${heading}:`, "");
     entries.forEach((entry, index) => {
       const prefix = marker(index);
       const [first = "", ...rest] = literalLines(entry);
@@ -124,7 +120,11 @@ function recipeSection(card: RecipeCard): string[] {
     });
     lines.push("");
   };
-  list("Ingredients", card.ingredients, () => "- ");
+  lines.push("Ingredients:", "");
+  for (const group of ingredientGroups(card, body)) {
+    if (group.heading) lines.push(`**${literalLines(group.heading).join(" ")}**`, "");
+    list(null, group.ingredients, () => "- ");
+  }
   list("Steps", card.steps, (index) => `${index + 1}. `);
   list("Notes", card.notes, () => "- ");
   return lines;
@@ -162,7 +162,7 @@ export function exportMarkdown(
     if (details.length) lines.push(`*${details.join(" · ")}*`, "");
     // After everything the memory already showed, so the original note and its details read exactly as before.
     const recipe = recipes.get(memory.id);
-    if (recipe) lines.push(...recipeSection(recipe));
+    if (recipe) lines.push(...recipeSection(recipe, memory.body));
   }
   return lines.join("\n");
 }

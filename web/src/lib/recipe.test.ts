@@ -8,6 +8,7 @@ import {
   CLAUDE_SETTINGS_TEXT,
   claudeSettingsCopy,
   enrichmentUsagePart,
+  ingredientGroups,
   initialRecipeView,
   isIngredientChecked,
   MAX_AUTOMATIC_RECIPE_REFRESHES,
@@ -1172,6 +1173,77 @@ describe("recipeDetails", () => {
     ]);
     expect(recipeDetails({ ...card, servings: "", prepTime: "", cookTime: "1½–2 hours at 325°F" })).toEqual([["Cook time", "1½–2 hours at 325°F"]]);
     expect(recipeDetails({ ...card, servings: "", prepTime: "", cookTime: "" })).toEqual([]);
+  });
+
+  it("displays a single label for prefixed excerpts without changing the saved values", () => {
+    const labelled = { ...card, servings: "Yield: 4", prepTime: "Prep time: 20 minutes", cookTime: "Cook time: 35–40 minutes" };
+    expect(recipeDetails(labelled)).toEqual([
+      ["Yield", "4"],
+      ["Prep time", "20 minutes"],
+      ["Cook time", "35–40 minutes"],
+    ]);
+    expect(labelled.prepTime).toBe("Prep time: 20 minutes");
+    expect(labelled.cookTime).toBe("Cook time: 35–40 minutes");
+  });
+
+  it("handles pasted spacing and case while preserving unrelated wording", () => {
+    expect(recipeDetails({ ...card, servings: "Makes 8", prepTime: " PREP  TIME :  ½ hour", cookTime: "cook time – 1:30" })).toEqual([
+      ["Yield", "Makes 8"],
+      ["Prep time", "½ hour"],
+      ["Cook time", "1:30"],
+    ]);
+    expect(recipeDetails({ ...card, servings: "", prepTime: "Prep time: ", cookTime: "Cook time varies by oven" })).toEqual([
+      ["Cook time", "Cook time varies by oven"],
+    ]);
+  });
+});
+
+describe("ingredient sections from the saved note", () => {
+  const pie = { ...card, title: "Pie", ingredients: ["1 egg", "½ cup butter", "1 egg", "3 apples"] };
+
+  it.each([
+    "Pie. Crust: 1 egg, ½ cup butter. Filling: 1 egg, 3 apples. Bake.",
+    "Pie. Ingredients: Crust: 1 egg, ½ cup butter; Filling: 1 egg, 3 apples. Bake.",
+    "Pie\nCrust\n1 egg\n½ cup butter\nFilling\n1 egg\n3 apples",
+    "Pie\r\nCrust:\r\n- 1 egg\r\n- ½ cup butter\r\nFilling:\r\n• 1 egg\r\n• 3 apples",
+    "Pie\n**Crust:** 1 egg, ½ cup butter\n**Filling**: 1 egg, 3 apples",
+    "Pie\n## Crust\n1 egg\n½ cup\nbutter\n## Filling\n1 egg\n3 apples",
+  ])("retains sections and independent global checkbox positions for %s", (body) => {
+    const groups = ingredientGroups(pie, body);
+    expect(groups).toEqual([
+      { heading: "Crust", start: 0, ingredients: ["1 egg", "½ cup butter"] },
+      { heading: "Filling", start: 2, ingredients: ["1 egg", "3 apples"] },
+    ]);
+    const [crust, filling] = groups;
+    const key = recipeCardKey(1, 1, pie);
+    const checks = toggleIngredient(NO_INGREDIENT_CHECKS, key, filling!.start);
+    expect(isIngredientChecked(checks, key, crust!.start)).toBe(false);
+    expect(isIngredientChecked(checks, key, filling!.start)).toBe(true);
+  });
+
+  it("keeps an unlabelled first section and matches whole quantities, including across line breaks", () => {
+    const body = "Ingredients: 1 egg, 1 / 2 tsp sugar.\nFor the filling\n- 2 tsp\nsugar";
+    expect(ingredientGroups({ ...pie, ingredients: ["1 egg", "2 tsp sugar"] }, body)).toEqual([
+      { heading: null, start: 0, ingredients: ["1 egg"] },
+      { heading: "For the filling", start: 1, ingredients: ["2 tsp sugar"] },
+    ]);
+  });
+
+  it("matches the first ingredient after the dish name even when the name contains it", () => {
+    const cake = { ...card, title: "Olive oil cake", ingredients: ["Olive oil", "2 eggs", "Sugar"] };
+    expect(ingredientGroups(cake, "Olive oil cake\nBatter: Olive oil, 2 eggs.\nGlaze: Sugar")).toEqual([
+      { heading: "Batter", start: 0, ingredients: ["Olive oil", "2 eggs"] },
+      { heading: "Glaze", start: 2, ingredients: ["Sugar"] },
+    ]);
+  });
+
+  it("leaves a regular list alone and falls back intact if the source cannot be matched in order", () => {
+    const flat = [{ heading: null, start: 0, ingredients: pie.ingredients }];
+    expect(ingredientGroups(pie, "Pie\nIngredients: 1 egg, ½ cup butter, 1 egg, 3 apples. Method: Mix.")).toEqual(flat);
+    expect(ingredientGroups(pie, "Pie: 1 egg, ½ cup butter, 1 egg, 3 apples. Bake.")).toEqual(flat);
+    expect(ingredientGroups(pie, "Family Favorite\n1 egg, ½ cup butter, 1 egg, 3 apples. Bake.")).toEqual(flat);
+    expect(ingredientGroups(pie, "Crust: 1 egg, ½ cup butter. Filling: 3 apples.")).toEqual(flat);
+    expect(ingredientGroups(pie, "Filling: 1 egg, 3 apples. Crust: 1 egg, ½ cup butter.")).toEqual(flat);
   });
 });
 

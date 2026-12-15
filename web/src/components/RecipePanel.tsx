@@ -1,6 +1,7 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { Memory } from "../../../shared/types";
 import {
+  ingredientGroups,
   initialRecipeView,
   isIngredientChecked,
   NO_INGREDIENT_CHECKS,
@@ -71,6 +72,7 @@ export function RecipePanel({
   const card = model.card;
   const cardKey = card ? recipeCardKey(memory.id, memory.updatedAt, card) : null;
   const details = card ? recipeDetails(card) : [];
+  const groups = useMemo(() => (card ? ingredientGroups(card, memory.body) : []), [card, memory.body]);
 
   const format = () => {
     const instance = controller.current;
@@ -126,31 +128,43 @@ export function RecipePanel({
           <fieldset className="mt-4 min-w-0">
             <legend className="text-base font-semibold">Ingredients</legend>
             <p className="text-xs text-stone-500 dark:text-stone-400">Ticks are only for now and aren't saved.</p>
-            <ul className="mt-1 divide-y divide-amber-200/70 dark:divide-amber-900/50">
-              {card.ingredients.map((ingredient, index) => {
-                const checked = cardKey !== null && isIngredientChecked(checks, cardKey, index);
-                return (
-                  // Positions identify ingredients: an ingredient listed twice is two separate lines.
-                  <li key={index}>
-                    <label className="flex min-h-11 cursor-pointer items-start gap-3 py-2">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggle(index)}
-                        className="mt-0.5 size-6 shrink-0 cursor-pointer accent-indigo-700 dark:accent-indigo-400"
-                      />
-                      <span
-                        className={`min-w-0 flex-1 text-base leading-relaxed break-words whitespace-pre-wrap ${
-                          checked ? "text-stone-500 line-through dark:text-stone-400" : ""
-                        }`}
-                      >
-                        {ingredient}
-                      </span>
-                    </label>
-                  </li>
-                );
-              })}
-            </ul>
+            {groups.map(({ heading, start, ingredients }) => (
+              <div key={start}>
+                {heading && (
+                  <h4 id={`${id}-group-${start}`} className="mt-4 text-sm font-semibold break-words text-amber-900 dark:text-amber-200">
+                    {heading}
+                  </h4>
+                )}
+                <ul
+                  aria-labelledby={heading ? `${id}-group-${start}` : undefined}
+                  className="mt-1 divide-y divide-amber-200/70 dark:divide-amber-900/50"
+                >
+                  {ingredients.map((ingredient, offset) => {
+                    const index = start + offset;
+                    const checked = cardKey !== null && isIngredientChecked(checks, cardKey, index);
+                    return (
+                      <li key={index}>
+                        <label className="flex min-h-11 cursor-pointer items-start gap-3 py-2">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggle(index)}
+                            className="mt-0.5 size-6 shrink-0 cursor-pointer accent-indigo-700 dark:accent-indigo-400"
+                          />
+                          <span
+                            className={`min-w-0 flex-1 text-base leading-relaxed break-words whitespace-pre-wrap ${
+                              checked ? "text-stone-500 line-through dark:text-stone-400" : ""
+                            }`}
+                          >
+                            {ingredient}
+                          </span>
+                        </label>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ))}
           </fieldset>
 
           <h4 className="mt-4 text-base font-semibold">Instructions</h4>

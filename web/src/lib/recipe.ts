@@ -13,6 +13,8 @@ import type { Memory } from "../../../shared/types";
 import { ApiError, formatRecipe, getRecipe } from "../api";
 import { applyKeywordInput, type PillInput } from "./keywords";
 
+export { ingredientGroups, recipeDetails } from "../../../shared/recipePresentation";
+
 /** How long to wait after a pending answer before reading the status again. */
 export const RECIPE_REFRESH_INTERVAL_MS = 3_000;
 /** Automatic status reads per pending card. After that only the user's own refresh reads it again. */
@@ -697,16 +699,6 @@ export function recipePanelModel({ me, memory, view, dirty, busy }: RecipePanelI
   // A card on screen while editing describes what is saved, not the draft.
   if (model.card && dirty) model.hints.unshift(RECIPE_PANEL_TEXT.savedCard);
   return model;
-}
-
-/** The card's yield and times that the note gives, labelled, in a fixed order, exactly as written. */
-export function recipeDetails(card: RecipeCard): [label: string, value: string][] {
-  const details: [string, string][] = [
-    ["Yield", card.servings],
-    ["Prep time", card.prepTime],
-    ["Cook time", card.cookTime],
-  ];
-  return details.filter(([, value]) => value.trim() !== "");
 }
 
 /**
