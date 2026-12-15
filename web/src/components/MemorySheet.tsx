@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { hasRecipeKeyword } from "../../../shared/recipe";
 import {
   CATEGORIES,
   CATEGORY_LABELS,
@@ -178,6 +179,7 @@ export function MemorySheet({
   const archived = memory.archivedAt !== null;
   // Decided by the saved memory only: a Recipe pill in the draft shows nothing until it is saved.
   const recipe = recipePanelVisible(me, memory);
+  const [editedRecipe, setEditedRecipe] = useState(false);
 
   const [retry, setRetry] = useState(0);
   const relatedKey = JSON.stringify([memory.id, memory.body, memory.customKeywords, memory.photos, retry]);
@@ -248,6 +250,8 @@ export function MemorySheet({
     // Valid unfinished keyword text is saved too; invalid text blocks the whole save so nothing changes partially.
     const committed = applyKeywordInput(pills.keywords, pills.input, true);
     if (committed.input) return;
+    if (recipe && editedRecipe && (body.trim() !== memory.body || !hasRecipeKeyword(committed.keywords)) &&
+        !window.confirm("Saving this change will remove your edited recipe card. Continue?")) return;
     setPills(committed);
     return run("save", async () => {
       // Unchanged keywords stay out of the request, so text edits still work against servers without keywords.
@@ -326,6 +330,7 @@ export function MemorySheet({
           dirty={dirty}
           busy={busy !== null}
           onEditOriginal={editOriginal}
+          onEditedChange={setEditedRecipe}
           onReopen={reopenSaved}
         />
       )}

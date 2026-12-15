@@ -1,5 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import type { SavedRecipeCard } from "../../../shared/recipe";
 import type { Memory } from "../../../shared/types";
+import { RecipeEditor } from "./RecipeEditor";
 import {
   ingredientGroups,
   initialRecipeView,
@@ -30,6 +32,7 @@ export function RecipePanel({
   dirty,
   busy,
   onEditOriginal,
+  onEditedChange,
   onReopen,
 }: {
   /** The `/api/me` response. */
@@ -42,6 +45,8 @@ export function RecipePanel({
   busy: boolean;
   /** Moves to the original note's editor. */
   onEditOriginal: () => void;
+  /** Protect saved corrections when the original note or Recipe keyword is changed. */
+  onEditedChange: (edited: boolean) => void;
   /** Closes the sheet (with discard protection) so the saved note can be reopened. */
   onReopen: () => void;
 }) {
@@ -49,6 +54,7 @@ export function RecipePanel({
   const controller = useRef<RecipeController | null>(null);
   const [view, setView] = useState<RecipeView>(initialRecipeView);
   const [checks, setChecks] = useState<IngredientChecks>(NO_INGREDIENT_CHECKS);
+  const [editor, setEditor] = useState<{ card: SavedRecipeCard; revision: string } | null>(null);
 
   // One controller per mounted panel. Unmounting aborts the read in flight, clears the refresh timer and ignores any
   // late reply.
@@ -70,6 +76,9 @@ export function RecipePanel({
 
   const model = recipePanelModel({ me, memory, view, dirty, busy });
   const card = model.card;
+  const edited = card?.ingredientHeadings !== undefined;
+  const revision = view.revision;
+  useEffect(() => { onEditedChange(edited); }, [edited, onEditedChange]);
   const cardKey = card ? recipeCardKey(memory.id, memory.updatedAt, card) : null;
   const details = card ? recipeDetails(card) : [];
   const groups = useMemo(() => (card ? ingredientGroups(card, memory.body) : []), [card, memory.body]);
@@ -93,9 +102,18 @@ export function RecipePanel({
       aria-labelledby={`${id}-title`}
       className="mt-3 min-w-0 rounded-2xl bg-amber-50 px-4 py-3 text-stone-900 ring-1 ring-amber-200 dark:bg-amber-950/30 dark:text-stone-100 dark:ring-amber-900/60"
     >
-      <h3 id={`${id}-title`} className="text-lg leading-snug font-semibold break-words">
-        {card?.title || "Recipe"}
-      </h3>
+      <div className="flex items-start justify-between gap-2">
+        <h3 id={`${id}-title`} className="min-w-0 self-center text-lg leading-snug font-semibold break-words">
+          {card?.title || "Recipe"}
+        </h3>
+        {card && revision && memory.archivedAt === null && (
+          <button type="button" className={`${SECONDARY_BUTTON} shrink-0`}
+            disabled={busy || dirty || view.activity !== "none" || !!view.error}
+            onClick={() => setEditor({ card, revision })}>
+            Edit recipe
+          </button>
+        )}
+      </div>
 
       <div role="status" aria-live="polite" className="text-sm leading-relaxed">
         {model.status && (
@@ -196,6 +214,11 @@ export function RecipePanel({
           {hint}
         </p>
       ))}
+      {edited && (
+        <p className="mt-4 text-sm leading-relaxed text-stone-600 dark:text-stone-300">
+          Changing the original text or removing the Recipe keyword will clear this card and your edits.
+        </p>
+      )}
 
       {(model.format || model.checkAgain || model.reopen || model.editOriginal) && (
         <div className="mt-3 flex flex-wrap gap-2">
@@ -225,6 +248,14 @@ export function RecipePanel({
             </button>
           )}
         </div>
+      )}
+      {editor && (
+        <RecipeEditor
+          card={editor.card}
+          body={memory.body}
+          onSave={(edit) => controller.current?.save(editor.revision, edit) ?? Promise.resolve("Reopen this recipe to edit it.")}
+          onClose={() => setEditor(null)}
+        />
       )}
     </section>
   );

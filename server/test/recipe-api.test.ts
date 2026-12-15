@@ -10,6 +10,7 @@ import {
 } from "../../shared/types.js";
 import { UsageLog, type LlmRequest, type LlmResult } from "../src/ai.js";
 import { ENRICH_PROMPT, Enricher } from "../src/enrich.js";
+import { exportJson, exportMarkdown, exportSnapshot } from "../src/export.js";
 import { RECIPE_PROMPT } from "../src/recipe.js";
 import { SmartTagWorker } from "../src/smartTagWorker.js";
 import { FakeLlm } from "./fakeLlm.js";
@@ -183,6 +184,7 @@ const envelope = (memory: Pick<Memory, "id" | "updatedAt">, state: RecipeRespons
   memoryId: memory.id,
   updatedAt: memory.updatedAt,
   state,
+  ...(state.status === "ready" ? { revision: expect.stringMatching(/^[0-9a-f]{64}$/) } : {}),
 });
 
 describe("recipe capability", () => {
@@ -607,6 +609,115 @@ describe("Format recipe", () => {
   });
 });
 
+describe("manual corrections to ready recipe cards", () => {
+  const edit = {
+    ...cardFor(PANCAKES), title: "Sunday pancakes", servings: "6", prepTime: "5 min", cookTime: "12 min",
+    ingredients: ["1½ cups flour", "1 egg", "1 egg"], steps: ["Mix.", "Cook."], notes: ["Try berries."],
+    ingredientHeadings: [{ start: 0, heading: "Batter" }, { start: 2, heading: "Topping" }],
+  };
+
+  async function fixture() {
+    const api = await setup({ ai: false });
+    const { store } = c();
+    const { memory } = await store.create({ body: PANCAKES, customKeywords: ["Recipe"] });
+    const tags = store.smartTags;
+    const path = recipePath(memory.id);
+    const read = async () => json<RecipeResponse>(await api.get(path));
+    const put = (body: unknown) => api.send(path, {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+    const ready = async () => {
+      tags.request(memory.id, "recipe");
+      tags.finish(tags.pending("recipe")[0]!, { status: "ready", card: cardFor(PANCAKES) });
+      return { expectedUpdatedAt: memory.updatedAt, expectedRevision: (await read()).revision!, card: edit };
+    };
+    return { api, store, memory, tags, path, read, put, ready };
+  }
+
+  it("edits with Claude off, preserves the note, keeps v1 readable and exports corrected sections", async () => {
+    const { api, store, memory, path, ready, read, put } = await fixture();
+    const input = await ready();
+    const before = jobs();
+    const saved = await put(input);
+    expect(saved.status).toBe(200);
+    expect(saved.headers.get("cache-control")).toBe("no-store");
+    const response = await json<RecipeResponse>(saved);
+    const { ingredientHeadings, ...card } = edit;
+    expect(response).toEqual({ ...envelope(memory, { status: "ready", card }), ingredientHeadings });
+    expect(response.revision).not.toBe(input.expectedRevision);
+    expect(await read()).toEqual(response);
+    expect(await json(await api.postJson(path, { expectedUpdatedAt: memory.updatedAt }))).toEqual(response);
+    expect(store.require(memory.id)).toEqual(memory);
+    expect(jobs()).toEqual(before);
+    expect(claude().requests).toEqual([]);
+    const { memories, recipes } = exportSnapshot(store);
+    const exported = exportJson(memories, 0, "UTC", recipes);
+    expect(JSON.parse(exported).memories[0]).toMatchObject({ body: PANCAKES, recipe: edit });
+    expect(exported).not.toContain(response.revision);
+    const markdown = exportMarkdown(memories, 0, "UTC", recipes);
+    expect(markdown).toContain("**Batter**\n\n- 1½ cups flour\n- 1 egg");
+    expect(markdown).toContain("**Topping**\n\n- 1 egg");
+    expect(markdown).toContain("1. Mix.\n2. Cook.");
+  });
+
+  it("replays a lost save safely and rejects stale changes to either the card or source", async () => {
+    const { api, memory, ready, read, put } = await fixture();
+    const input = await ready();
+    expect((await put(input)).status).toBe(200);
+    const saved = await read();
+    expect(await json(await put(input))).toEqual(saved);
+    const next = { ...input, card: { ...edit, title: "Brunch", ingredientHeadings: [] } };
+    expect((await put(next)).status).toBe(409);
+    expect(await read()).toEqual(saved);
+    expect((await put({ ...next, expectedRevision: saved.revision })).status).toBe(200);
+    const newest = await read();
+    expect(newest.ingredientHeadings).toEqual([]);
+    const note = await json<Memory>(await api.patch(`/api/memories/${memory.id}`, { body: TOAST }));
+    expect((await put({ ...input, expectedRevision: newest.revision })).status).toBe(409);
+    expect((await put({ ...input, expectedRevision: newest.revision, expectedUpdatedAt: note.updatedAt })).status).toBe(409);
+    expect((await read()).state.status).toBe("idle");
+  });
+
+  it("rejects malformed cards, invalid section offsets, and unversioned edits without changing anything", async () => {
+    const { ready, read, put } = await fixture();
+    const input = await ready();
+    const before = await read();
+    for (const patch of [
+      { ingredients: [] }, { steps: ["  "] }, { notes: Array(101).fill("x") }, { title: "x".repeat(20_000) },
+      { extra: true }, { ingredientHeadings: undefined }, { ingredientHeadings: [{ start: -1, heading: "a" }] },
+      { ingredientHeadings: [{ start: 3, heading: "a" }] }, { ingredientHeadings: [{ start: 0, heading: " " }] },
+      { ingredientHeadings: [{ start: 1, heading: "a" }, { start: 1, heading: "b" }] },
+      { ingredientHeadings: [{ start: 2, heading: "a" }, { start: 0, heading: "b" }] },
+      { ingredientHeadings: [{ start: 0, heading: "x".repeat(20_000) }] },
+    ]) expect((await put({ ...input, card: { ...edit, ...patch } })).status).toBe(400);
+    for (const patch of [{ expectedRevision: null }, { expectedUpdatedAt: undefined }, { card: undefined }, { body: "" }]) {
+      expect((await put({ ...input, ...patch })).status).toBe(400);
+    }
+    expect(await read()).toEqual(before);
+  });
+
+  it("never creates, retries or replaces unfinished, failed, archived or deleted work", async () => {
+    const { api, memory, tags, read, put } = await fixture();
+    const input = { expectedUpdatedAt: memory.updatedAt, expectedRevision: "0".repeat(64), card: edit };
+    expect((await put(input)).status).toBe(409);
+    tags.request(memory.id, "recipe");
+    expect((await put(input)).status).toBe(409);
+    tags.finish(tags.pending("recipe")[0]!, { status: "failed", reason: "not_recipe" });
+    expect((await put(input)).status).toBe(409);
+    expect((await read()).state.status).toBe("failed");
+    tags.request(memory.id, "recipe", { retry: true });
+    tags.finish(tags.pending("recipe")[0]!, { status: "ready", card: cardFor(PANCAKES) });
+    const path = `/api/memories/${memory.id}`;
+    await api.patch(path, { archived: true });
+    const old = await read();
+    expect((await put({ ...input, expectedUpdatedAt: old.updatedAt, expectedRevision: old.revision })).status).toBe(409);
+    expect(await read()).toEqual(old);
+    await api.delete(path);
+    expect((await put(input)).status).toBe(404);
+    expect(jobs()).toEqual([]);
+  });
+});
+
 describe("recipe routes and the rest of Recall", () => {
   it("are session only: no session or a Shortcuts key gets 401, a cross-site POST 403, and Siri is unchanged", async () => {
     const api = await setup();
@@ -619,6 +730,8 @@ describe("recipe routes and the rest of Recall", () => {
       { method: "POST", headers: { "content-type": "application/json" }, body },
       { method: "GET", headers: bearer },
       { method: "POST", headers: { ...bearer, "content-type": "application/json" }, body },
+      { method: "PUT", headers: { "content-type": "application/json" }, body },
+      { method: "PUT", headers: { ...bearer, "content-type": "application/json" }, body },
     ];
     for (const path of [recipePath(memory.id), recipePath(999_999)]) {
       for (const init of attempts) {
@@ -634,6 +747,11 @@ describe("recipe routes and the rest of Recall", () => {
       body,
     });
     expect(crossSite.status).toBe(403);
+    expect((await api.send(recipePath(memory.id), {
+      method: "PUT",
+      headers: { "content-type": "application/json", origin: "https://evil.example", host: "recall.fly.dev" },
+      body,
+    })).status).toBe(403);
 
     // Siri still saves plain text: no keywords, no recipe request.
     const siri = await c().app.request("/api/capture", {

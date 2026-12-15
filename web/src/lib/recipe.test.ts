@@ -3,6 +3,7 @@ import { MAX_CUSTOM_KEYWORDS } from "../../../shared/keywords";
 import type { RecipeCard, RecipeState } from "../../../shared/recipe";
 import { ApiError, formatRecipe, getRecipe, onUnauthorized } from "../api";
 import { applyKeywordInput, type PillInput } from "./keywords";
+import { prepareRecipeEdit, recipeDraft } from "./recipeEdit";
 import {
   canFormatRecipe,
   CLAUDE_SETTINGS_TEXT,
@@ -1162,6 +1163,95 @@ describe("recipePanelModel", () => {
       card: null,
       format: { label: "Format recipe", disabled: false },
     });
+  });
+});
+
+describe("manual recipe edits", () => {
+  const revision = "a".repeat(64);
+  const next = "b".repeat(64);
+  const original = reply(READY, { revision });
+  const updated = { ...card, title: "New title", ingredients: ["2 cups flour", "1 egg"] };
+  const ingredientHeadings = [{ start: 1, heading: "Wet" }];
+  const edit = { ...updated, ingredientHeadings };
+  const saved = reply({ status: "ready", card: updated }, { revision: next, ingredientHeadings });
+
+  it("captures inferred sections before editing and recalculates offsets without merging duplicate ingredients", () => {
+    const source = "Pie\nCrust\n1 egg\n½ cup butter\nFilling\n1 egg\n3 apples";
+    const pie = { ...card, title: "Pie", ingredients: ["1 egg", "½ cup butter", "1 egg", "3 apples"] };
+    const draft = recipeDraft(pie, source);
+    expect(draft.sections).toEqual([{ heading: "Crust", lines: "1 egg\n½ cup butter" }, { heading: "Filling", lines: "1 egg\n3 apples" }]);
+    draft.sections[0]!.lines = "1 egg\r\n¼ cup oil\n\n1 tsp vanilla";
+    draft.sections[1]!.heading = " Fruit ";
+    draft.notes = "  Try pears. \n\nUse a deep pan.";
+    draft.steps = "Mix.\n  Bake. ";
+    draft.servings = " ";
+    const result = prepareRecipeEdit(draft);
+    if ("error" in result) throw new Error(result.error);
+    expect(result.card).toEqual({
+      ...pie, servings: "", steps: ["Mix.", "Bake."], notes: ["Try pears.", "Use a deep pan."],
+      ingredients: ["1 egg", "¼ cup oil", "1 tsp vanilla", "1 egg", "3 apples"],
+      ingredientHeadings: [{ start: 0, heading: "Crust" }, { start: 3, heading: "Fruit" }],
+    });
+    expect(ingredientGroups(result.card, source)[1]).toEqual({ start: 3, heading: "Fruit", ingredients: ["1 egg", "3 apples"] });
+    expect(prepareRecipeEdit(recipeDraft(result.card, source))).toEqual(result);
+    expect(pie.ingredients[1]).toBe("½ cup butter");
+    expect(ingredientGroups({ ...pie, ingredientHeadings: [] }, source)).toHaveLength(1);
+    expect(ingredientGroups(edit, source)[0]).toEqual({ start: 0, heading: null, ingredients: ["2 cups flour"] });
+  });
+
+  it("keeps required lists, section names and text within the shared limits", () => {
+    const draft = recipeDraft(card, "");
+    for (const patch of [
+      { sections: [] }, { sections: [{ heading: "Filling", lines: " " }] }, { steps: "\n " },
+      { notes: "a\n".repeat(101) }, { title: "x".repeat(20_000) },
+    ]) expect(prepareRecipeEdit({ ...draft, ...patch })).toHaveProperty("error");
+  });
+
+  it("accepts versioned replies and rejects section positions outside the card", () => {
+    expect(parseRecipeResponse(saved, MEMORY_ID)).toEqual(reply({ status: "ready", card: edit }, { revision: next }));
+    expect(parseRecipeResponse({ ...saved, revision: "broken" }, MEMORY_ID)).toBeNull();
+    expect(parseRecipeResponse({ ...saved, ingredientHeadings: [{ start: 2, heading: "Oops" }] }, MEMORY_ID)).toBeNull();
+  });
+
+  it("saves once with Claude off and updates the visible card without reformatting or fetching", async () => {
+    const { controller, server } = setup(script(() => json(200, original), () => json(200, saved)));
+    await controller.open(context({ me: ME_AI_OFF }));
+    const first = controller.save(revision, edit);
+    await controller.save(revision, edit);
+    expect(await first).toBeNull();
+    expect(controller.getView()).toMatchObject({ state: { status: "ready", card: edit }, activity: "none", revision: next });
+    expect(server.methods()).toEqual(["GET", "PUT"]);
+    expect(JSON.parse(String(server.calls[1]!.body))).toEqual({ expectedUpdatedAt: SAVED_AT, expectedRevision: revision, card: edit });
+  });
+
+  it("leaves the displayed card untouched on conflict, offline failure or unexpected reply, and allows retry", async () => {
+    const { controller, server } = setup(script(
+      () => json(200, original), () => json(409, { error: "card_changed" }), offline,
+      () => json(200, original), () => json(200, saved),
+    ));
+    await controller.open(context());
+    expect(await controller.save(revision, edit)).toMatch(/changed elsewhere/);
+    expect(await controller.save(revision, edit)).toMatch(/connection/);
+    expect(await controller.save(revision, edit)).toMatch(/confirm/);
+    expect(controller.getView()).toMatchObject({ state: READY, revision, activity: "none" });
+    expect(await controller.save(revision, edit)).toBeNull();
+    expect(server.methods()).toEqual(["GET", "PUT", "PUT", "PUT", "PUT"]);
+  });
+
+  it("ignores late saves after switching memories and never writes to a read-only server", async () => {
+    const delayed = deferred<Response>();
+    const { controller, server } = setup(script(
+      () => json(200, original), () => delayed.promise, () => json(200, reply(READY, { memoryId: 99 })),
+    ));
+    await controller.open(context());
+    const saving = controller.save(revision, edit);
+    await controller.open(context({ memoryId: 99 }));
+    delayed.resolve(json(200, saved));
+    await saving;
+    expect(controller.getView()).toMatchObject({ memoryId: 99, state: READY, activity: "none" });
+    expect(controller.getView().revision).toBeUndefined();
+    await controller.save(revision, edit);
+    expect(server.methods()).toEqual(["GET", "PUT", "GET"]);
   });
 });
 

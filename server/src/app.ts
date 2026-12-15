@@ -6,7 +6,9 @@ import { HTTPException } from "hono/http-exception";
 import { secureHeaders } from "hono/secure-headers";
 import { z } from "zod";
 import { KEYWORD_CAPTURE_CAPABILITY, KEYWORD_RENAME_CAPABILITY } from "../../shared/keywords.js";
-import { hasRecipeKeyword, RECIPE_CAPABILITY, wantsRecipeCard, type RecipeResponse } from "../../shared/recipe.js";
+import {
+  hasRecipeKeyword, RECIPE_CAPABILITY, validateEditedRecipeCard, wantsRecipeCard, type RecipeResponse,
+} from "../../shared/recipe.js";
 import {
   CATEGORIES,
   PHOTO_TEXT_CAPABILITY,
@@ -100,6 +102,10 @@ const reconcileBody = z
 const keywordRenameBody = z.object({ from: z.string().max(1000), to: z.string().max(1000) }).strict();
 /** The recall's `updatedAt` the device is showing. The note and its keywords are always read from what is saved. */
 const recipeBody = z.object({ expectedUpdatedAt: z.number().int().nonnegative() }).strict();
+const recipeEditBody = recipeBody.extend({
+  expectedRevision: z.string().regex(/^[a-f0-9]{64}$/),
+  card: z.unknown(),
+});
 const keywordParam = z.string().max(200).optional();
 const updateBody = z
   .object({
@@ -506,11 +512,13 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
   });
 
   /** The card state with the saved version of the memory it belongs to. Reads only: never writes or wakes anything. */
-  const recipeResponse = (memoryId: number, updatedAt: number): RecipeResponse => ({
-    memoryId,
-    updatedAt,
-    state: store.smartTags.recipeState(memoryId),
-  });
+  const recipeResponse = (memoryId: number, updatedAt: number): RecipeResponse => {
+    const { state, revision } = store.smartTags.readRecipe(memoryId);
+    if (state.status !== "ready") return { memoryId, updatedAt, state };
+    // Older recipe-v1 readers reject extra keys inside the card but ignore extra envelope fields.
+    const { ingredientHeadings, ...card } = state.card;
+    return { memoryId, updatedAt, state: { status: "ready", card }, revision, ingredientHeadings };
+  };
 
   /**
    * The memory's recipe card state. A pure read: it never requests, retries or wakes anything, and a ready card stays
@@ -562,6 +570,27 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
         // Only a row this server can't process (a newer app's format) is left neither pending nor ready.
         throw recipeUnavailable();
     }
+  });
+
+  /** A session-only, manual correction. No enrichment, model call, or write to the original memory. */
+  app.put("/api/memories/:id/recipe", async (c) => {
+    const id = parseId(c.req.param("id"));
+    const input = parseWith(recipeEditBody, await readJson(c));
+    const card = validateEditedRecipeCard(input.card);
+    if (!card) throw badRequest("Check the recipe fields, ingredient sections and steps.");
+    const response = store.db.transaction(() => {
+      const row = store.getRow(id);
+      if (!row) throw notFound();
+      if (row.updated_at !== input.expectedUpdatedAt) throw recipeChanged();
+      const ineligible = recipeIneligibility(row);
+      if (ineligible) throw recipeRejection(ineligible);
+      if (!store.smartTags.editRecipe(id, input.expectedRevision, card)) {
+        throw new HttpError(409, "card_changed", "The recipe has changed. Reopen it to see the current card.");
+      }
+      return recipeResponse(id, row.updated_at);
+    })();
+    c.header("Cache-Control", "no-store");
+    return c.json(response);
   });
 
   app.patch("/api/memories/:id", async (c) => {

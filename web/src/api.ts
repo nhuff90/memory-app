@@ -14,6 +14,7 @@ import type {
   UsageSummary,
 } from "../../shared/types";
 import { keywordKey, keywordsError } from "../../shared/keywords";
+import type { EditedRecipeCard } from "../../shared/recipe";
 
 /**
  * Older servers send photos without `text`. A missing, non-string or whitespace-only value becomes null; real text
@@ -267,6 +268,12 @@ export const getRecipe = (memoryId: number, signal?: AbortSignal): Promise<unkno
  */
 export const formatRecipe = (memoryId: number, expectedUpdatedAt: number, signal?: AbortSignal): Promise<{ status: number; data: unknown }> =>
   apiWithStatus<unknown>(`/api/memories/${memoryId}/recipe`, { method: "POST", json: { expectedUpdatedAt }, signal });
+
+/** Correct a ready card independently of the source note and the formatter. */
+export const saveRecipe = (
+  memoryId: number, expectedUpdatedAt: number, expectedRevision: string, card: EditedRecipeCard, signal: AbortSignal,
+): Promise<unknown> =>
+  api<unknown>(`/api/memories/${memoryId}/recipe`, { method: "PUT", json: { expectedUpdatedAt, expectedRevision, card }, signal });
 
 export const updateMemory = async (id: number, patch: { body?: string; archived?: boolean; category?: Category; pinned?: boolean; customKeywords?: string[] }) =>
   normalizeMemory(await api<Memory>(`/api/memories/${id}`, { method: "PATCH", json: patch }));

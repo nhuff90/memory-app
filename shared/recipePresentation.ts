@@ -1,4 +1,4 @@
-import type { RecipeCard } from "./recipe.js";
+import type { RecipeCard, SavedRecipeCard } from "./recipe.js";
 import { collapse, excerptIndex, sourceText } from "./recipeSource.js";
 
 /** A verbatim excerpt can include its own label. Remove only the matching prefix when we supply that label. */
@@ -47,10 +47,19 @@ function headingBefore(gap: string, title: string): { label: string; explicit: b
  * Recover section boundaries from the saved note for old and new cards. Match each occurrence in order, even
  * when two lines are identical. If the card can't be aligned, keep every ingredient in one unlabelled list.
  */
-export function ingredientGroups(card: RecipeCard, body: string): IngredientGroup[] {
+export function ingredientGroups(card: SavedRecipeCard, body: string): IngredientGroup[] {
+  const flat = [{ heading: null, start: 0, ingredients: card.ingredients }];
+  // Even a one-word correction can break excerpt matching. Manual edits keep their own section boundaries.
+  if (card.ingredientHeadings) {
+    const headings = card.ingredientHeadings;
+    if (!headings.length) return flat;
+    const sections = headings[0]!.start === 0 ? headings : [{ heading: null, start: 0 }, ...headings];
+    return sections.map(({ heading, start }, index) => ({
+      heading, start, ingredients: card.ingredients.slice(start, sections[index + 1]?.start),
+    }));
+  }
   const source = sourceText(body);
   const groups: IngredientGroup[] = [];
-  const flat = [{ heading: null, start: 0, ingredients: card.ingredients }];
   // A title like "Olive oil cake" may itself contain the first ingredient.
   let cursor = excerptIndex(source, card.title) === 0 ? card.title.length : 0;
   let headingCount = 0;

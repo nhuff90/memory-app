@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { Readable } from "node:stream";
 import { ZipArchive, type ZipEntryData } from "archiver";
-import type { RecipeCard } from "../../shared/recipe.js";
+import type { SavedRecipeCard } from "../../shared/recipe.js";
 import { ingredientGroups, recipeDetails } from "../../shared/recipePresentation.js";
 import { CATEGORY_LABELS, type Memory } from "../../shared/types.js";
 import type { MemoryStore } from "./memories.js";
@@ -9,7 +9,7 @@ import type { MemoryStore } from "./memories.js";
 const photoName = (memoryId: number, photoId: number) => `photos/${memoryId}-${photoId}.jpg`;
 
 /** Finished recipe cards by memory ID. A memory without a current ready card has no entry. */
-export type ExportRecipes = ReadonlyMap<number, RecipeCard>;
+export type ExportRecipes = ReadonlyMap<number, SavedRecipeCard>;
 
 const NO_RECIPES: ExportRecipes = new Map();
 
@@ -103,7 +103,7 @@ function literalLines(text: string): string[] {
  * A finished recipe card as its own section: the details it has, bulleted ingredients, numbered steps and any notes,
  * in that order. A value spanning lines continues inside its own line or list item.
  */
-function recipeSection(card: RecipeCard, body: string): string[] {
+function recipeSection(card: SavedRecipeCard, body: string): string[] {
   const lines = ["### Formatted recipe", ""];
   const details: [string, string][] = [["Title", card.title], ...recipeDetails(card)];
   for (const [label, value] of details) {

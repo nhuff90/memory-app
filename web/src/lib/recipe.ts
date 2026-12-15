@@ -3,14 +3,17 @@ import {
   parseRecipeState,
   RECIPE_CAPABILITY,
   RECIPE_FAILURE_REASONS,
+  validateEditedRecipeCard,
+  type EditedRecipeCard,
   type RecipeCard,
+  type SavedRecipeCard,
   type RecipeFailureReason,
   type RecipeResponse,
   type RecipeState,
 } from "../../../shared/recipe";
 import { keywordsError, MAX_CUSTOM_KEYWORDS } from "../../../shared/keywords";
 import type { Memory } from "../../../shared/types";
-import { ApiError, formatRecipe, getRecipe } from "../api";
+import { ApiError, formatRecipe, getRecipe, saveRecipe } from "../api";
 import { applyKeywordInput, type PillInput } from "./keywords";
 
 export { ingredientGroups, recipeDetails } from "../../../shared/recipePresentation";
@@ -57,6 +60,15 @@ export function parseRecipeResponse(value: unknown, memoryId: number): RecipeRes
   const updatedAt = value.updatedAt;
   if (typeof updatedAt !== "number" || !Number.isSafeInteger(updatedAt) || updatedAt < 0) return null;
   const state = parseRecipeState(value.state);
+  if (state?.status === "ready" && value.revision !== undefined) {
+    if (typeof value.revision !== "string" || !/^[a-f0-9]{64}$/.test(value.revision)) return null;
+    if (value.ingredientHeadings !== undefined) {
+      const card = validateEditedRecipeCard({ ...state.card, ingredientHeadings: value.ingredientHeadings });
+      if (!card) return null;
+      state.card = card;
+    }
+    return { memoryId, updatedAt, state, revision: value.revision };
+  }
   return state ? { memoryId, updatedAt, state } : null;
 }
 
@@ -227,6 +239,7 @@ export function canFormatRecipe(input: RecipeFormatInput): boolean {
 export interface RecipeClient {
   read(memoryId: number, signal: AbortSignal): Promise<unknown>;
   format(memoryId: number, expectedUpdatedAt: number, signal: AbortSignal): Promise<{ status: number; data: unknown }>;
+  save: typeof saveRecipe;
 }
 
 /** Timers for automatic refreshes. Defaults to the global `setTimeout`. */
@@ -238,6 +251,7 @@ export interface RecipeScheduler {
 const apiClient: RecipeClient = {
   read: (memoryId, signal) => getRecipe(memoryId, signal),
   format: (memoryId, expectedUpdatedAt, signal) => formatRecipe(memoryId, expectedUpdatedAt, signal),
+  save: saveRecipe,
 };
 
 const globalScheduler: RecipeScheduler = {
@@ -266,8 +280,10 @@ export interface RecipeView {
    * or one for another version; kept, with `error` set, when a request couldn't complete.
    */
   state: RecipeState | null;
+  /** Only editable, ready cards have a revision. Old servers still support reading. */
+  revision?: string;
   /** The request in flight. Only one runs at a time. */
-  activity: "none" | "reading" | "formatting";
+  activity: "none" | "reading" | "formatting" | "saving";
   /** Why the last request failed. Until a read succeeds, Format recipe isn't offered. */
   error: RecipeError | null;
   /** Automatic status reads made since the card became pending. */
@@ -414,6 +430,36 @@ export class RecipeController {
     );
   }
 
+  /** Save the revision the editor opened. Errors belong to its draft, leaving the displayed card intact. */
+  async save(revision: string, card: EditedRecipeCard): Promise<string | null> {
+    const context = this.context;
+    const changed = "This recipe changed elsewhere. Copy your corrections, then cancel and reopen the memory.";
+    if (!context || !this.canRequest() || this.view.state?.status !== "ready" || this.view.revision !== revision) return changed;
+    // Compare canonical cards so field order cannot make a successful save look like a failure.
+    const edit = validateEditedRecipeCard(card);
+    if (!edit) return "Check the ingredients and instructions before saving.";
+    const { signal, isCurrent } = this.begin("saving", {});
+    try {
+      const data = await this.client.save(context.memoryId, context.updatedAt, revision, edit, signal);
+      if (!isCurrent()) return changed;
+      const response = parseRecipeResponse(data, context.memoryId);
+      if (response?.updatedAt !== context.updatedAt || response.state.status !== "ready" || !response.revision ||
+          JSON.stringify(response.state.card) !== JSON.stringify(edit)) {
+        return "Couldn't confirm the saved recipe. Your changes are still here. Try saving again.";
+      }
+      this.accept(response, context, false);
+      return null;
+    } catch (error) {
+      if (error instanceof ApiError && (error.status === 409 || error.status === 404)) return changed;
+      return "Couldn't save the recipe. Your changes are still here. Check your connection and try again.";
+    } finally {
+      if (isCurrent() && this.view.activity === "saving") {
+        this.inflight = null;
+        this.update({ activity: "none" });
+      }
+    }
+  }
+
   /** Stops everything for good: aborts the request in flight, clears the timer and ignores any late reply. */
   dispose(): void {
     this.cancel();
@@ -447,7 +493,7 @@ export class RecipeController {
     }
   }
 
-  private begin(activity: "reading" | "formatting", patch: Partial<RecipeView>): { signal: AbortSignal; isCurrent: () => boolean } {
+  private begin(activity: "reading" | "formatting" | "saving", patch: Partial<RecipeView>): { signal: AbortSignal; isCurrent: () => boolean } {
     this.inflight?.abort();
     const controller = new AbortController();
     this.inflight = controller;
@@ -474,6 +520,7 @@ export class RecipeController {
     this.lastValidStatus = response.state.status;
     this.update({
       state: response.state,
+      revision: response.revision,
       activity: "none",
       error: null,
       automaticRefreshes,
@@ -490,7 +537,7 @@ export class RecipeController {
     this.inflight = null;
     this.clearTimer();
     const clearState = invalidReply || error.problem === "changed";
-    this.update({ ...(clearState ? { state: null } : {}), activity: "none", error, refreshScheduled: false });
+    this.update({ ...(clearState ? { state: null, revision: undefined } : {}), activity: "none", error, refreshScheduled: false });
   }
 
   /** Schedules the next automatic read while a card is pending, shown, Claude is on and the limit isn't reached. */
@@ -566,7 +613,7 @@ export const RECIPE_PANEL_TEXT = {
   blankPhotoText:
     "This note has no text to format yet. Use “Add to note” under the photo's text to put it in the note, save it, then choose Format recipe.",
   saveFirst: "Save your changes first. Format recipe uses the saved note.",
-  savedCard: "This card shows the saved note, not your unsaved changes.",
+  savedCard: "You have unsaved changes to the original note.",
   correct: "Something wrong? Correct the original note below, save it, then choose Format recipe again.",
 } as const;
 
@@ -585,7 +632,7 @@ export interface RecipePanelInput {
 
 export interface RecipePanelModel {
   /** The ready card for exactly the saved version on screen, or null. */
-  card: RecipeCard | null;
+  card: SavedRecipeCard | null;
   /** Progress or outcome for the polite status region. */
   status: string | null;
   /** Work is under way: show a progress indicator beside `status`. */
@@ -676,8 +723,10 @@ export function recipePanelModel({ me, memory, view, dirty, busy }: RecipePanelI
     }
   } else if (state.status === "ready") {
     model.status = RECIPE_PANEL_TEXT.ready;
-    if (!ai) model.hints.push(RECIPE_PANEL_TEXT.aiOffCard);
-    else if (!archived) model.hints.push(RECIPE_PANEL_TEXT.correct);
+    if (!view.revision) {
+      if (!ai) model.hints.push(RECIPE_PANEL_TEXT.aiOffCard);
+      else if (!archived) model.hints.push(RECIPE_PANEL_TEXT.correct);
+    }
   } else {
     // Idle or failed: the only states that can be formatted.
     if (state.status === "failed") model.problem = recipeFailureMessage(state.reason);

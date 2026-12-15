@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type RefObject } from "react";
 import type { KeywordRenameResult, KeywordUsage, MeResponse } from "../../../shared/types";
+import { RECIPE_KEYWORD_KEY } from "../../../shared/recipe";
 import { errorMessage, renameKeyword } from "../api";
 import { planKeywordRename, supportsKeywordRename, type KeywordRenamePlan } from "../lib/keywords";
 
@@ -102,6 +103,7 @@ function RenameForm({
   const plan = planKeywordRename(vocabulary, entry, text);
   const valid = plan.kind === "rename" || plan.kind === "respell" || plan.kind === "merge";
   const canSave = valid && online && !sending;
+  const clearsRecipes = entry.key === RECIPE_KEYWORD_KEY && (plan.kind === "rename" || plan.kind === "merge");
 
   useEffect(() => {
     input.current?.focus();
@@ -119,6 +121,8 @@ function RenameForm({
 
   async function send(to: string) {
     if (inFlight.current) return;
+    if (clearsRecipes && plan.kind === "rename" &&
+        !window.confirm("This removes all formatted recipe cards, including your edits. Continue?")) return;
     inFlight.current = true;
     setSending(true);
     onSendingChange(true);
@@ -191,6 +195,7 @@ function RenameForm({
       <p id={planId} aria-live="polite" className={plan.kind === "invalid" ? ERROR : MUTED}>
         {planText(entry, plan)}
       </p>
+      {clearsRecipes && <p className={ERROR}>This removes all recipe cards and their edits. Original notes stay saved.</p>}
 
       {confirming && mergeTarget && plan.kind === "merge" ? (
         <div role="group" aria-labelledby={`${planId}-confirm`} className="rounded-xl bg-amber-50 p-3 dark:bg-amber-950/40">

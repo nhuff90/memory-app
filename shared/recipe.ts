@@ -24,9 +24,8 @@ export function wantsRecipeCard(memory: Pick<Memory, "customKeywords">): boolean
 }
 
 /**
- * A structured cooking card. Every value is a short excerpt of the saved note, kept as written: fractions, ranges,
- * temperatures, units and free-text quantities are never converted. A detail the note doesn't give is the empty
- * string (or, for notes, an empty list); the UI supplies a generic heading when there is no title.
+ * A structured cooking card. Generated values are verbatim excerpts. A user can subsequently correct them without
+ * editing the saved note. Missing details are empty strings (or, for notes, an empty list).
  */
 export interface RecipeCard {
   title: string;
@@ -40,6 +39,19 @@ export interface RecipeCard {
   /** Optional tips, substitutions or variations. Often empty. */
   notes: string[];
 }
+
+/** A heading starts at the given zero-based ingredient position and runs until the next heading. */
+export interface IngredientHeading {
+  start: number;
+  heading: string;
+}
+
+/** Only manual edits carry explicit headings. An empty array deliberately keeps one unlabelled list. */
+export interface EditedRecipeCard extends RecipeCard {
+  ingredientHeadings: IngredientHeading[];
+}
+
+export type SavedRecipeCard = RecipeCard & { ingredientHeadings?: IngredientHeading[] };
 
 export const RECIPE_SCALAR_FIELDS = ["title", "servings", "prepTime", "cookTime"] as const;
 export const RECIPE_LIST_FIELDS = ["ingredients", "steps", "notes"] as const;
@@ -61,11 +73,11 @@ export type RecipeFailureReason = (typeof RECIPE_FAILURE_REASONS)[number];
 export type RecipeState =
   | { status: "idle" }
   | { status: "pending" }
-  | { status: "ready"; card: RecipeCard }
+  | { status: "ready"; card: SavedRecipeCard }
   | { status: "failed"; reason: RecipeFailureReason };
 
 /**
- * What `GET` and `POST /api/memories/:id/recipe` answer: the memory's recipe card state, read together with the
+ * What `GET`, `POST` and `PUT /api/memories/:id/recipe` answer: the memory's recipe card state, read together with the
  * memory's saved `updatedAt`. Send that `updatedAt` back as `expectedUpdatedAt` to ask for a card of exactly that
  * saved version of the note.
  */
@@ -73,6 +85,10 @@ export interface RecipeResponse {
   memoryId: number;
   updatedAt: number;
   state: RecipeState;
+  /** Ready cards on servers supporting manual corrections. Independent of the note's timestamp. */
+  revision?: string;
+  /** Kept outside the strict seven-field card on the wire so older clients can still read edited recipes. */
+  ingredientHeadings?: IngredientHeading[];
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -123,6 +139,26 @@ export function validateRecipeCard(value: unknown): RecipeCard | null {
 
 export function isRecipeCard(value: unknown): value is RecipeCard {
   return validateRecipeCard(value) !== null;
+}
+
+/** Separate from model validation. An edit can introduce new text, but must keep a valid card and ordered sections. */
+export function validateEditedRecipeCard(value: unknown): EditedRecipeCard | null {
+  if (!isPlainObject(value)) return null;
+  const { ingredientHeadings, ...fields } = value;
+  const card = validateRecipeCard(fields);
+  if (!card || !Array.isArray(ingredientHeadings) || ingredientHeadings.length > card.ingredients.length) return null;
+  const headings: IngredientHeading[] = [];
+  let length = recipeCardTextLength(card);
+  for (const item of ingredientHeadings) {
+    if (!isPlainObject(item) || !hasExactKeys(item, ["start", "heading"])) return null;
+    const { start, heading } = item;
+    if (typeof start !== "number" || !Number.isInteger(start) || start <= (headings.at(-1)?.start ?? -1) || start >= card.ingredients.length) return null;
+    if (typeof heading !== "string" || !heading.trim() || /[\r\n]/.test(heading)) return null;
+    length += heading.length;
+    if (length > MAX_RECIPE_CARD_TEXT) return null;
+    headings.push({ start, heading });
+  }
+  return { ...card, ingredientHeadings: headings };
 }
 
 /** Characters of text across every field of the card. */

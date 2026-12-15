@@ -3,10 +3,14 @@ import {
   parseRecipeState,
   RECIPE_FAILURE_REASONS,
   RECIPE_KEYWORD_KEY,
+  validateEditedRecipeCard,
   validateRecipeCard,
+  type EditedRecipeCard,
   type RecipeCard,
   type RecipeFailureReason,
+  type RecipeResponse,
   type RecipeState,
+  type SavedRecipeCard,
 } from "../../shared/recipe.js";
 import type { DB } from "./db.js";
 
@@ -123,13 +127,21 @@ function storedRecipeState(row: JobRow): RecipeState {
   switch (row.state) {
     case "pending":
       return { status: "pending" };
-    case "ready":
-      return parseRecipeState({ status: "ready", card: parseJson(row.result_json) }) ?? invalidReply();
+    case "ready": {
+      const value = parseJson(row.result_json);
+      const card = validateRecipeCard(value) ?? validateEditedRecipeCard(value);
+      return card ? { status: "ready", card } : invalidReply();
+    }
     case "failed":
       return parseRecipeState({ status: "failed", reason: row.failure_code }) ?? invalidReply();
     default:
       return invalidReply();
   }
+}
+
+// A replacement request and a manual correction both invalidate an open editor, even for an unchanged note.
+function cardRevision(row: JobRow): string {
+  return createHash("sha256").update(row.request_id).update("\0").update(row.result_json!).digest("hex");
 }
 
 /**
@@ -205,11 +217,35 @@ export class SmartTagStore {
    * has a reason; a stored card or reason that doesn't validate reads as `failed` with `invalid_reply`. Never writes.
    */
   recipeState(memoryId: number): RecipeState {
+    return this.readRecipe(memoryId).state;
+  }
+
+  /** Read the card and its edit revision from the very same job. */
+  readRecipe(memoryId: number): Pick<RecipeResponse, "state" | "revision"> {
     const row = this.row(memoryId, "recipe");
-    if (!row || row.format_version !== RECIPE_FORMAT_VERSION) return idle();
+    if (!row || row.format_version !== RECIPE_FORMAT_VERSION) return { state: idle() };
     const state = storedRecipeState(row);
-    if (!this.isCurrent(row, { outdatedAllowed: state.status === "ready" })) return idle();
-    return state;
+    if (!this.isCurrent(row, { outdatedAllowed: state.status === "ready" })) return { state: idle() };
+    return state.status === "ready" ? { state, revision: cardRevision(row) } : { state };
+  }
+
+  /** Replace only a current, finished card. A retry after a lost response can safely repeat the same edit. */
+  editRecipe(memoryId: number, expectedRevision: string, edit: EditedRecipeCard): boolean {
+    const card = validateEditedRecipeCard(edit);
+    if (!card) return false;
+    const result = JSON.stringify(card);
+    return this.db.transaction(() => {
+      const row = this.row(memoryId, "recipe");
+      if (!row || row.format_version !== RECIPE_FORMAT_VERSION || !this.isCurrent(row)) return false;
+      if (storedRecipeState(row).status !== "ready") return false;
+      if (row.result_json === result) return true;
+      if (cardRevision(row) !== expectedRevision) return false;
+      const saved = this.db.prepare(
+        `UPDATE smart_tag_jobs SET result_json = ?
+         WHERE memory_id = ? AND kind = 'recipe' AND state = 'ready' AND request_id = ? AND result_json = ?`,
+      ).run(result, memoryId, row.request_id, row.result_json);
+      return saved.changes === 1;
+    })();
   }
 
   /**
@@ -219,7 +255,7 @@ export class SmartTagStore {
    * outdated keeps its card), and the stored card validates. Pending, failed, stale, unknown-version and malformed rows
    * are left out. Run it in the transaction that reads the memories for a consistent snapshot. Never writes.
    */
-  readyRecipeCards(): Map<number, RecipeCard> {
+  readyRecipeCards(): Map<number, SavedRecipeCard> {
     const rows = this.db
       .prepare(
         `SELECT j.*, m.body, m.archived_at,
@@ -229,7 +265,7 @@ export class SmartTagStore {
          ORDER BY j.memory_id`,
       )
       .all(KEYWORDS.recipe, RECIPE_FORMAT_VERSION) as (JobRow & SourceRow)[];
-    const cards = new Map<number, RecipeCard>();
+    const cards = new Map<number, SavedRecipeCard>();
     for (const row of rows) {
       if (!isCurrentFor(row, row, { outdatedAllowed: true })) continue;
       const state = storedRecipeState(row);
