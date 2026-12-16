@@ -1,3 +1,5 @@
+import type { RecipePreview } from "./recipeRecall.js";
+
 export const CATEGORIES = ["people", "things", "work", "hobbies", "other"] as const;
 export type Category = (typeof CATEGORIES)[number];
 
@@ -39,6 +41,8 @@ export interface Memory {
   archivedAt: number | null;
   enrichedAt: number | null;
   photos: Photo[];
+  /** Optional display-only summary of a current ready recipe; older servers omit it. */
+  recipePreview?: RecipePreview;
 }
 
 export interface MemoryList {
