@@ -259,7 +259,7 @@ describe("scoped Ask", () => {
       })).toBe(true);
       cards.push(ctx.store.require(memory.id));
     }
-    const result = await ask.ask("fennel", "UTC", { scope });
+    const result = await ask.ask("fennel", "UTC", { scope, cardAware: true });
     expect(promptIds(llm)).toEqual([cards[0]!.id]);
     expect(llm.lastContent).toBe(`Question: fennel\n\nNotes, newest first:\n${formatNotes([cards[0]!], "UTC")}`);
     excludes(llm, result, [cards[1]!]);

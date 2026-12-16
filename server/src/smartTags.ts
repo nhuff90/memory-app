@@ -255,18 +255,22 @@ export class SmartTagStore {
    * memory. Only ready rows of this app's format version count, and each passes the same checks as `recipeState`: the
    * memory still carries the Recipe keyword, has saved text and has the note the card was made from (a memory marked
    * outdated keeps its card), and the stored card validates. Pending, failed, stale, unknown-version and malformed rows
-   * are left out. Run it in the transaction that reads the memories for a consistent snapshot. Never writes.
+   * are left out. When IDs are supplied, only those memories are read (an empty list reads none). Run it in the
+   * transaction that reads the memories for a consistent snapshot. Never writes.
    */
-  readyRecipeCards(): Map<number, SavedRecipeCard> {
+  readyRecipeCards(memoryIds?: readonly number[]): Map<number, SavedRecipeCard> {
+    if (memoryIds?.length === 0) return new Map();
     const rows = this.db
       .prepare(
         `SELECT j.*, m.body, m.archived_at,
            EXISTS (SELECT 1 FROM memory_keywords k WHERE k.memory_id = m.id AND k.keyword = ?) AS tagged
          FROM smart_tag_jobs j JOIN memories m ON m.id = j.memory_id
          WHERE j.kind = 'recipe' AND j.format_version = ? AND j.state = 'ready'
+         ${memoryIds === undefined ? "" : "AND j.memory_id IN (SELECT value FROM json_each(?))"}
          ORDER BY j.memory_id`,
       )
-      .all(KEYWORDS.recipe, RECIPE_FORMAT_VERSION) as (JobRow & SourceRow)[];
+      .all(KEYWORDS.recipe, RECIPE_FORMAT_VERSION,
+        ...(memoryIds === undefined ? [] : [JSON.stringify(memoryIds)])) as (JobRow & SourceRow)[];
     const cards = new Map<number, SavedRecipeCard>();
     for (const row of rows) {
       if (!isCurrentFor(row, row, { outdatedAllowed: true })) continue;
