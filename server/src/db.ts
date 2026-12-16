@@ -1,6 +1,8 @@
 import Database from "better-sqlite3";
 import { keywordKey } from "../../shared/keywords.js";
 import { MIGRATIONS } from "./migrations/index.js";
+import { initializeRecipeIndex } from "./recipeIndex.js";
+import { SmartTagStore } from "./smartTags.js";
 
 export type DB = Database.Database;
 
@@ -18,6 +20,7 @@ export function openDb(file: string): DB {
     db.pragma("busy_timeout = 5000");
     registerFunctions(db);
     migrate(db);
+    initializeRecipeIndex(db, () => new SmartTagStore(db).readyRecipeCards());
     return db;
   } catch (error) {
     // The caller never receives this connection if initialization fails.

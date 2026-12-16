@@ -13,6 +13,7 @@ import {
   type SavedRecipeCard,
 } from "../../shared/recipe.js";
 import type { DB } from "./db.js";
+import { replaceRecipeIndexEntry } from "./recipeIndex.js";
 
 /** The processors this app runs. Each is selected by exactly one normalized custom keyword. */
 export const SMART_TAG_KINDS = ["recipe"] as const;
@@ -152,7 +153,7 @@ function cardRevision(row: JobRow): string {
  * exists, isn't outdated, carries the processor's keyword and has saved text) and that digest are checked again
  * before dispatch, at completion and when the state is read, so a late result never replaces newer work or shows on a
  * changed memory. A ready card stays readable after its memory is marked outdated. These writes touch only
- * `smart_tag_jobs`: never the memory, its timestamps, enrichment, keywords, receipts, photos, embeddings or the
+ * `smart_tag_jobs` and its derived recipe index: never the memory, its timestamps, enrichment, keywords, receipts, photos, embeddings or the
  * keyword index.
  *
  * `MemoryStore` calls `request` from a new capture's own transaction when the server turned automatic requests on,
@@ -244,6 +245,7 @@ export class SmartTagStore {
         `UPDATE smart_tag_jobs SET result_json = ?
          WHERE memory_id = ? AND kind = 'recipe' AND state = 'ready' AND request_id = ? AND result_json = ?`,
       ).run(result, memoryId, row.request_id, row.result_json);
+      if (saved.changes === 1) this.indexRecipe(memoryId);
       return saved.changes === 1;
     })();
   }
@@ -354,6 +356,7 @@ export class SmartTagStore {
           FORMAT_VERSIONS[job.kind],
           row.source_digest,
         );
+      if (saved.changes === 1 && result !== null) this.indexRecipe(job.memoryId);
       return saved.changes === 1;
     })();
   }
@@ -389,6 +392,14 @@ export class SmartTagStore {
       for (const kind of SMART_TAG_KINDS) removed += remove.run(memoryId, kind, FORMAT_VERSIONS[kind]).changes;
       return removed;
     })();
+  }
+
+  /** Shares the read path's version, digest, eligibility and validation checks; never scans other cards. */
+  private indexRecipe(memoryId: number): void {
+    const state = this.recipeState(memoryId);
+    if (state.status === "ready") {
+      replaceRecipeIndexEntry(this.db, memoryId, state.card, this.source(memoryId, "recipe")!.body);
+    }
   }
 
   private row(memoryId: number, kind: SmartTagKind): JobRow | undefined {
