@@ -4,6 +4,7 @@ import type { Category } from "../../shared/types.js";
 import type { DB } from "./db.js";
 import type { Embedder } from "./embed.js";
 import { keywordClause, type MemoryChange, type MemoryStore } from "./memories.js";
+import { recipeLexicalCandidates } from "./recipeIndex.js";
 
 /** Reciprocal rank fusion constant: dampens the gap between the top few ranks. */
 const RRF_K = 60;
@@ -25,6 +26,8 @@ const RECENCY_DAYS = 120;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface SearchOptions {
+  /** Internal opt-in for current recipe card facts. Strict duplicate detection always uses source only. */
+  cardAware?: boolean;
   pinned?: boolean;
   /** Related retrieval excludes its source before either search's candidate limit. */
   excludeId?: number;
@@ -45,6 +48,8 @@ export interface SearchHit {
   score: number;
   keywordRank: number | null;
   similarity: number | null;
+  /** Internal excerpt hint only; look up current cards for returned IDs in bulk before presenting them. */
+  cardTerms?: string[];
 }
 
 /** An FTS5 query matching any term, each as a prefix so results appear while a word is half typed. */
@@ -116,7 +121,7 @@ export class VectorIndex {
       const similarity = dot(query, this.vectors[i]!);
       if (similarity >= minSimilarity) hits.push({ id: this.ids[i]!, similarity });
     }
-    return hits.sort((a, b) => b.similarity - a.similarity).slice(0, limit);
+    return hits.sort((a, b) => b.similarity - a.similarity || a.id - b.id).slice(0, limit);
   }
 }
 
@@ -210,7 +215,13 @@ export class SearchIndex {
     const limit = options.limit ?? 30;
     const minSimilarity = options.minSimilarity ?? (options.strict ? RELATED_SIMILARITY : MIN_SIMILARITY);
 
-    const keyword = this.keywordMatches(searchTerms(text), options);
+    const terms = searchTerms(text);
+    const cardAware = options.cardAware && !options.strict;
+    const keyword = cardAware
+      ? recipeLexicalCandidates(this.db, terms, terms.map((term) => matchQuery([term])), this.eligibleIds(options), CANDIDATES)
+      : this.keywordMatches(terms, options);
+    const cardTermsById = new Map(keyword.map((row) => [row.id, row.cardTerms]));
+    const exactTitles = new Set(keyword.filter((row) => row.exactTitle).map((row) => row.id));
     const { matches: meaning, closest } = await this.meaningMatches(text, minSimilarity, options);
     const similarityById = new Map(meaning.map((hit) => [hit.id, hit.similarity]));
 
@@ -222,8 +233,13 @@ export class SearchIndex {
         keywordRank: null,
         similarity: similarityById.get(id) ?? null,
         createdAt,
+        ...(cardTermsById.get(id)?.length ? { cardTerms: cardTermsById.get(id) } : {}),
       };
-      hit.score += (source === "keyword" ? 1 : MEANING_WEIGHT) / (RRF_K + rank);
+      const weight = source === "keyword" ? 1 : MEANING_WEIGHT;
+      // Exact card titles share the top lexical contribution. Ordinary lexical hits keep the original
+      // fusion weight so meaning-only results can still interleave, even in a full lexical window.
+      const fusionRank = source === "keyword" && exactTitles.has(id) ? 1 : rank;
+      hit.score += weight / (RRF_K + fusionRank);
       if (source === "keyword") hit.keywordRank = rank;
       fused.set(id, hit);
     };
@@ -248,7 +264,7 @@ export class SearchIndex {
       hits = hits.filter((hit) => (hit.similarity ?? 0) >= best - margin);
     }
     return hits
-      .sort((a, b) => b.score - a.score || b.createdAt - a.createdAt)
+      .sort((a, b) => b.score - a.score || b.createdAt - a.createdAt || a.id - b.id)
       .slice(0, limit)
       .map(({ createdAt: _createdAt, ...hit }) => hit);
   }
@@ -263,7 +279,7 @@ export class SearchIndex {
     return store.getMany(hits.map((hit) => hit.id));
   }
 
-  private keywordMatches(terms: string[], options: SearchOptions): CandidateRow[] {
+  private keywordMatches(terms: string[], options: SearchOptions): (CandidateRow & { cardTerms?: string[]; exactTitle?: boolean })[] {
     if (terms.length === 0) return [];
     const key = filterKey(options);
     return this.db
@@ -276,12 +292,24 @@ export class SearchIndex {
            AND (? = 0 OR m.pinned = 1)
            AND (? IS NULL OR m.id != ?)
            ${key ? `AND ${keywordClause("m")}` : ""}
-         ORDER BY bm25(memories_fts, 1.0, 0.5, 0.5, 0.5, 0.5), m.created_at DESC
+         ORDER BY bm25(memories_fts, 1.0, 0.5, 0.5, 0.5, 0.5), m.created_at DESC, m.id ASC
          LIMIT ?`,
       )
       .all(matchQuery(terms), options.includeArchived ? 1 : 0, options.category ?? null, options.category ?? null,
         options.pinned ? 1 : 0, options.excludeId ?? null, options.excludeId ?? null, ...(key ? [key] : []),
         CANDIDATES) as CandidateRow[];
+  }
+
+  private eligibleIds(options: SearchOptions): Set<number> {
+    const key = filterKey(options);
+    const rows = this.db.prepare(`SELECT id FROM memories
+      WHERE (? = 0 OR pinned = 1) AND (? IS NULL OR id != ?)
+        AND (? = 1 OR archived_at IS NULL) AND (? IS NULL OR category = ?)
+        ${key ? `AND ${keywordClause("memories")}` : ""}`)
+      .all(options.pinned ? 1 : 0, options.excludeId ?? null, options.excludeId ?? null,
+        options.includeArchived ? 1 : 0, options.category ?? null, options.category ?? null,
+        ...(key ? [key] : [])) as { id: number }[];
+    return new Set(rows.map((row) => row.id));
   }
 
   private async meaningMatches(
@@ -298,20 +326,14 @@ export class SearchIndex {
       this.log("Meaning search is unavailable; using keyword search only", error);
       return none;
     }
-    let eligible: Set<number> | undefined;
-    const key = filterKey(options);
-    if (options.pinned || options.excludeId !== undefined || key) {
-      const rows = this.db.prepare(`SELECT id FROM memories
-        WHERE (? = 0 OR pinned = 1) AND (? IS NULL OR id != ?)
-          AND (? = 1 OR archived_at IS NULL) AND (? IS NULL OR category = ?)
-          ${key ? `AND ${keywordClause("memories")}` : ""}`)
-        .all(options.pinned ? 1 : 0, options.excludeId ?? null, options.excludeId ?? null,
-          options.includeArchived ? 1 : 0, options.category ?? null, options.category ?? null,
-          ...(key ? [key] : [])) as { id: number }[];
-      eligible = new Set(rows.map((row) => row.id));
-    }
-    const nearest = this.vectors.nearest(queryVector, CANDIDATES * 3, minSimilarity, eligible);
-    if (nearest.length === 0) return none;
+    const eligible = this.eligibleIds(options);
+    const nearest = this.vectors.nearest(queryVector, CANDIDATES, minSimilarity, eligible);
+    // Preserve Already saved's historical archived reference without letting archived candidates crowd out
+    // visible results. Other filters previously opted out of that reference and continue to do so.
+    const strictReference = options.strict && !options.pinned && options.excludeId === undefined && !filterKey(options)
+      ? this.vectors.nearest(queryVector, 1, minSimilarity, this.eligibleIds({ ...options, includeArchived: true }))[0]?.similarity ?? 0
+      : 0;
+    if (nearest.length === 0) return { matches: [], closest: strictReference };
     const rows = this.db
       .prepare(
         `SELECT id, category, archived_at, created_at FROM memories WHERE id IN (SELECT value FROM json_each(?))`,
@@ -326,6 +348,6 @@ export class SearchIndex {
       .filter((hit) => options.includeArchived || byId.get(hit.id)!.archived_at === null)
       .slice(0, CANDIDATES)
       .map((hit) => ({ ...hit, createdAt: byId.get(hit.id)!.created_at }));
-    return { matches, closest: inCategory[0]?.similarity ?? 0 };
+    return { matches, closest: Math.max(strictReference, inCategory[0]?.similarity ?? 0) };
   }
 }
