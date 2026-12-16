@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { matchesAskScope, parseAskScope, type AskScope } from "../../shared/askScope.js";
 import type { AskResponse, Memory, Photo } from "../../shared/types.js";
 import { aiFailure, type LlmClient, type UsageLog } from "./ai.js";
 import { HttpError } from "./errors.js";
@@ -7,13 +8,18 @@ import type { SearchIndex } from "./search.js";
 
 export const NOTHING_FOUND = "I don't have anything about that.";
 const REFUSED = "I can't help with that one.";
-/** Questions go to Claude with at most this many notes; with this many or fewer saved, all of them go. */
+/** Questions go to Claude with at most this many notes; with this many or fewer eligible, all of them go. */
 const MAX_NOTES = 50;
 /** Looser than search: Claude reads the notes and ignores the ones that don't fit. */
 const ASK_MIN_SIMILARITY = 0.5;
 const MAX_RESULTS = 20;
 /** Ask sends at most this many characters of a memory's photo text (plus "…" when it's cut). */
 const MAX_PHOTO_TEXT = 1500;
+
+export interface AskOptions {
+  /** Missing means all current memories. Selectors intersect. */
+  scope?: AskScope;
+}
 
 const ANSWER_SCHEMA = {
   type: "object",
@@ -109,13 +115,20 @@ export class AskService {
     return this.deps.llm !== null;
   }
 
-  async ask(question: string, timeZone: string): Promise<Omit<AskResponse, "message">> {
+  async ask(question: string, timeZone: string, options: AskOptions = {}): Promise<Omit<AskResponse, "message">> {
     const { store, search, llm, usage, now } = this.deps;
     if (!llm) throw new HttpError(503, "ai_disabled", "Ask needs an Anthropic API key. Search still works.");
 
-    const hits = await search.search(question, { limit: MAX_NOTES, minSimilarity: ASK_MIN_SIMILARITY });
-    const matches = store.getMany(hits.map((hit) => hit.id));
-    const active = store.list({ limit: MAX_NOTES + 1 }).memories;
+    // Copy and validate once so an in-flight caller cannot change or broaden the requested selectors.
+    const scope = parseAskScope(options.scope);
+    const hits = await search.search(question, {
+      ...scope, cardAware: true, limit: MAX_NOTES, minSimilarity: ASK_MIN_SIMILARITY,
+    });
+    // Search can await embeddings. Re-read current rows, including keyword renames, pins and archives,
+    // before either the prompt or the non-cited results are assembled. Never refill from outside scope.
+    const matches = store.getMany([...new Set(hits.map((hit) => hit.id))])
+      .filter((memory) => matchesAskScope(memory, scope)).slice(0, MAX_NOTES);
+    const active = store.list({ ...scope, limit: MAX_NOTES + 1 }).memories;
     // Small collections go in whole, so Claude can answer even when search misses the right note.
     const notes = active.length <= MAX_NOTES ? active : matches;
     if (notes.length === 0) return { answer: NOTHING_FOUND, usedIds: [], results: [] };
