@@ -274,7 +274,7 @@ describe("opt-in recipe Ask evidence", () => {
     expect(bulk).not.toHaveBeenCalled();
   });
 
-  it("keeps Shortcuts and current HTTP routes note-only even if the client sends cardAware", async () => {
+  it("selects session card evidence and Shortcuts note evidence regardless of client cardAware", async () => {
     const { llm } = setup();
     const memory = await recipe();
     const api = client(ctx.app, await login(ctx.app));
@@ -282,14 +282,20 @@ describe("opt-in recipe Ask evidence", () => {
     const bulk = vi.spyOn(ctx.store.smartTags, "readyRecipeCards");
     const credentials: Record<string, string>[] = [{ cookie: await login(ctx.app) }, { authorization: `Bearer ${key.token}` }];
     for (const headers of credentials) {
+      bulk.mockClear();
       const response = await ctx.app.request("/api/ask", { method: "POST",
         headers: { ...headers, "content-type": "application/json" },
         body: JSON.stringify({ question: "soup", timeZone: "UTC", cardAware: true }) });
       expect(response.status).toBe(200);
       expect((await response.json() as AskResponse).answer).toBe("fixture answer");
-      expect(llm.lastContent).toBe(`Question: soup\n\nNotes, newest first:\n${formatNotes([memory], "UTC")}`);
+      if (headers.cookie) {
+        expect(llm.lastContent).toBe(`Question: soup\n\nNotes, newest first:\n${formatNotes([memory], "UTC", new Map([[memory.id, EDIT]]))}`);
+        expect(bulk).toHaveBeenCalledWith([memory.id]);
+      } else {
+        expect(llm.lastContent).toBe(`Question: soup\n\nNotes, newest first:\n${formatNotes([memory], "UTC")}`);
+        expect(bulk).not.toHaveBeenCalled();
+      }
     }
-    expect(bulk).not.toHaveBeenCalled();
     expect(llm.requests).toHaveLength(2);
   });
 });

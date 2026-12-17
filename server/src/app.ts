@@ -5,6 +5,9 @@ import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
 import { secureHeaders } from "hono/secure-headers";
 import { z } from "zod";
+import { matchesAskScope, parseAskScope, SCOPED_ASK_CAPABILITY, type AskScope } from "../../shared/askScope.js";
+import { buildRecipePreview } from "../../shared/recipeRecall.js";
+import { searchTerms } from "../../shared/text.js";
 import { KEYWORD_CAPTURE_CAPABILITY, KEYWORD_RENAME_CAPABILITY } from "../../shared/keywords.js";
 import {
   hasRecipeKeyword, RECIPE_CAPABILITY, validateEditedRecipeCard, wantsRecipeCard, type RecipeResponse,
@@ -17,6 +20,7 @@ import {
   type KeywordRenameResult,
   type KeywordVocabulary,
   type MeResponse,
+  type Memory,
   type MemoryList,
   type SearchResponse,
 } from "../../shared/types.js";
@@ -129,6 +133,17 @@ const askBody = z.object({
   question: z.string().trim().min(1).max(500),
   timeZone: z.string().max(64).optional(),
 });
+const scopedAskBody = askBody.extend({
+  timeZone: z.string().max(64).refine(isValidTimeZone).optional(),
+  scope: z.unknown().transform((value, ctx) => {
+    try {
+      const scope = parseAskScope(value);
+      if (scope) return scope;
+    } catch { /* Invalid scopes must fail closed. */ }
+    ctx.addIssue({ code: "custom", message: "Choose a valid Ask scope." });
+    return z.NEVER;
+  }),
+}).strict();
 const listQuery = z.object({
   pinned: z.enum(["0", "1"]).optional(),
   cursor: z
@@ -298,13 +313,38 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
   const timeZoneOr = (...choices: (string | null | undefined)[]) =>
     choices.find((timeZone) => timeZone && isValidTimeZone(timeZone)) ?? config.timeZone;
+  /** Call in the memory reader's transaction. One bounded lookup; never starts recipe work. */
+  const withRecipePreviews = (memories: Memory[], query = ""): Memory[] => {
+    const cards = store.smartTags.readyRecipeCards(memories.map((memory) => memory.id));
+    return memories.map((memory) => {
+      const card = cards.get(memory.id);
+      if (!card) return memory;
+      const preview = buildRecipePreview(card, memory.body, query);
+      // Search matches individual terms too. Recompute excerpts from current facts, never cached hit text.
+      if (!preview.excerpt) {
+        for (const term of searchTerms(query)) {
+          const excerpt = buildRecipePreview(card, memory.body, term).excerpt;
+          if (excerpt) { preview.excerpt = excerpt; break; }
+        }
+      }
+      return { ...memory, recipePreview: preview };
+    });
+  };
+  const sessionAskResponse = (result: Omit<AskResponse, "message">, question: string, scope?: AskScope): AskResponse =>
+    store.db.transaction(() => {
+      // The provider can be in flight while a note or card is edited. Present the saved state at read time.
+      const memories = store.getMany(result.results.map((memory) => memory.id))
+        .filter((memory) => matchesAskScope(memory, scope));
+      return { ...result, message: result.answer,
+        results: withRecipePreviews(memories, question) };
+    })();
   const me = (): MeResponse => ({
     aiEnabled: llm !== null,
     model: llm?.model ?? null,
     photoCaptions: llm !== null && settings.photoCaptions(),
     counts: store.counts(),
     // Recipe reads work with Claude off too; `aiEnabled` says whether new cards can be made.
-    capabilities: [KEYWORD_CAPTURE_CAPABILITY, KEYWORD_RENAME_CAPABILITY, PHOTO_TEXT_CAPABILITY, RECIPE_CAPABILITY],
+    capabilities: [KEYWORD_CAPTURE_CAPABILITY, KEYWORD_RENAME_CAPABILITY, PHOTO_TEXT_CAPABILITY, RECIPE_CAPABILITY, SCOPED_ASK_CAPABILITY],
     photoText: { unread: store.countPhotosWithoutText(), requested: settings.readSavedPhotoText() },
   });
 
@@ -340,6 +380,12 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
 
   app.get("/api/health", (c) => c.json({ ok: true }));
 
+  app.use("/api/*", async (c, next) => {
+    if (["/api/me", "/api/ask", "/api/ask/scoped", "/api/memories", "/api/search"].includes(c.req.path)) {
+      c.header("Cache-Control", "no-store");
+    }
+    await next();
+  });
   app.use("/api/*", originCheck);
 
   app.post("/api/login", async (c) => {
@@ -409,11 +455,24 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
   });
 
   app.post("/api/ask", async (c) => {
-    const { question, timeZone } = parseWith(askBody, await readJson(c), "Ask a question first.");
+    const input = await readJson(c);
+    if (input && typeof input === "object" && Object.prototype.hasOwnProperty.call(input, "scope")) {
+      throw badRequest("Use scoped Ask to ask within filters.");
+    }
+    const { question, timeZone } = parseWith(askBody, input, "Ask a question first.");
     const auth = c.get("auth");
-    const result = await asker.ask(question, timeZoneOr(timeZone, auth.kind === "token" ? auth.timeZone : null));
-    const response: AskResponse = { ...result, message: result.answer };
+    const result = await asker.ask(question, timeZoneOr(timeZone, auth.kind === "token" ? auth.timeZone : null),
+      { cardAware: auth.kind === "session" });
+    const response: AskResponse = auth.kind === "session" ? sessionAskResponse(result, question)
+      : { ...result, message: result.answer };
     return c.json(response);
+  });
+
+  // Deliberately absent from TOKEN_ROUTES: only signed-in clients can use filtered Ask.
+  app.post("/api/ask/scoped", async (c) => {
+    const { question, timeZone, scope } = parseWith(scopedAskBody, await readJson(c), "Choose a valid question and scope.");
+    const result = await asker.ask(question, timeZoneOr(timeZone), { cardAware: true, scope });
+    return c.json(sessionAskResponse(result, question, scope));
   });
 
   /** Plain-text capture for Siri Shortcuts: `{ "text": "ipad in gym" }`. */
@@ -429,15 +488,18 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
 
   app.get("/api/memories", (c) => {
     const query = parseWith(listQuery, c.req.query());
-    const result: MemoryList = store.list({
-      pinned: query.pinned === "1",
-      cursor: query.cursor ?? null,
-      limit: query.limit,
-      category: query.category ?? null,
-      includeArchived: query.archived === "1",
-      withPhotosOnly: query.photos === "1",
-      keyword: query.keyword ?? null,
-    });
+    const result: MemoryList = store.db.transaction(() => {
+      const page = store.list({
+        pinned: query.pinned === "1",
+        cursor: query.cursor ?? null,
+        limit: query.limit,
+        category: query.category ?? null,
+        includeArchived: query.archived === "1",
+        withPhotosOnly: query.photos === "1",
+        keyword: query.keyword ?? null,
+      });
+      return { ...page, memories: withRecipePreviews(page.memories) };
+    })();
     return c.json(result);
   });
 
@@ -498,9 +560,13 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
       category: query.category ?? null,
       includeArchived: query.archived === "1",
       strict: query.strict === "1",
+      cardAware: query.strict !== "1",
       keyword: query.keyword ?? null,
     });
-    const response: SearchResponse = { results: store.getMany(hits.map((hit) => hit.id)) };
+    const response: SearchResponse = store.db.transaction(() => {
+      const memories = store.getMany(hits.map((hit) => hit.id));
+      return { results: query.strict === "1" ? memories : withRecipePreviews(memories, query.q) };
+    })();
     return c.json(response);
   });
 

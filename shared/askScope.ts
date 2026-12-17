@@ -1,7 +1,7 @@
 import { keywordKey, MAX_CUSTOM_KEYWORD_LENGTH } from "./keywords.js";
 import { isCategory, type Category, type Memory } from "./types.js";
 
-/** Reserved for a later API rollout; defining this does not advertise support. */
+/** Advertises the session-only /api/ask/scoped route; aiEnabled still controls Ask availability. */
 export const SCOPED_ASK_CAPABILITY = "scoped-ask-v1";
 
 /** Selectors intersect. Outdated visibility is a browsing option, never an Ask selector. */

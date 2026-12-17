@@ -117,7 +117,7 @@ describe("internal card-aware search", () => {
     expect(await ids("tablet")).toEqual([memory.id]);
   });
 
-  it("keeps default, explicitly disabled, strict, Related and HTTP searches source-only", async () => {
+  it("keeps internal defaults, disabled, strict and Related source-only while HTTP search opts in", async () => {
     ctx = makeContext();
     const id = await recipe();
     expect(await ctx.search.search("fennel")).toEqual([]);
@@ -126,9 +126,12 @@ describe("internal card-aware search", () => {
     const { memory: source } = await ctx.store.create({ body: "fennel" });
     expect(await ctx.search.related(ctx.store, source.id)).toEqual([]);
     const api = client(ctx.app, await login(ctx.app));
-    const response = await api.get("/api/search?q=saffron&cardAware=1");
+    const response = await api.get("/api/search?q=saffron");
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ results: [] });
+    expect(await response.json()).toEqual({ results: [{ ...ctx.store.require(id), recipePreview: {
+      title: "Saffron chowder", yield: "", prepTime: "", cookTime: "", edited: true, excerpt: "Saffron chowder",
+    } }] });
+    expect(await (await api.get("/api/search?q=saffron&strict=1")).json()).toEqual({ results: [] });
     expect(await ids("saffron")).toEqual([id]);
   });
 
