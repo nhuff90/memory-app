@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { CATEGORY_LABELS, type Category, type Memory } from "../../../shared/types";
+import { CATEGORY_LABELS, type Category, type KeywordUsage, type Memory } from "../../../shared/types";
 import { askQuestion, errorMessage } from "../api";
 import { useRecent, useSearch } from "../lib/hooks";
 import { AnswerCard, type AnswerState } from "./AnswerCard";
 import { CloseIcon, SearchIcon, SparkIcon } from "./icons";
 import { MemoryList } from "./MemoryCard";
 import { PeopleGrid } from "./PeopleGrid";
+import { CollectionPicker } from "./CollectionPicker";
 
 const FILTERS: (Category | "pinned" | null)[] = [null, "pinned", "people", "things", "work", "hobbies"];
 
@@ -19,6 +20,9 @@ export function RecallTab({
   refreshKey,
   aiEnabled,
   keyword,
+  vocabulary,
+  vocabularyFresh,
+  vocabularyError,
   onKeywordChange,
   onOpen,
 }: {
@@ -27,6 +31,9 @@ export function RecallTab({
   aiEnabled: boolean;
   /** One exact custom keyword filter, intersected with every other filter. */
   keyword: string | null;
+  vocabulary: readonly KeywordUsage[];
+  vocabularyFresh: boolean;
+  vocabularyError: string | null;
   onKeywordChange: (keyword: string | null) => void;
   onOpen: (memory: Memory) => void;
 }) {
@@ -36,7 +43,7 @@ export function RecallTab({
   const pinned = selected === "pinned";
   const category = pinned ? null : selected;
   // Tagged with the refresh count it was asked at: once any memory changes, the answer may be stale.
-  const [asked, setAsked] = useState<{ state: AnswerState; refreshKey: number } | null>(null);
+  const [asked, setAsked] = useState<{ state: AnswerState; refreshKey: number; keyword: string | null } | null>(null);
   const asking = useRef<AbortController | null>(null);
   const search = useSearch(query, { archived: showOutdated, refreshKey, category, pinned, keyword });
   const recent = useRecent({ archived: showOutdated, refreshKey, category, pinned, keyword });
@@ -53,7 +60,7 @@ export function RecallTab({
   const showFaces = category === "people" && !searching;
   // Faces already appear in the grid above the list.
   const recentMemories = showFaces ? recent.memories.filter((memory) => memory.photos.length === 0) : recent.memories;
-  const answer = asked && asked.refreshKey === refreshKey && asked.state.question === trimmed ? asked.state : null;
+  const answer = asked && asked.keyword === keyword && asked.refreshKey === refreshKey && asked.state.question === trimmed ? asked.state : null;
   const answered = answer?.status === "done" ? answer.response : null;
   const usedIds = useMemo(() => new Set(answered?.usedIds ?? []), [answered]);
 
@@ -66,7 +73,7 @@ export function RecallTab({
     asking.current = controller;
     const question = trimmed;
     const settle = (state: AnswerState) => {
-      if (!controller.signal.aborted) setAsked({ state, refreshKey });
+      if (!controller.signal.aborted) setAsked({ state, refreshKey, keyword });
     };
     settle({ question, status: "loading" });
     askQuestion(question, controller.signal).then(
@@ -154,16 +161,19 @@ export function RecallTab({
         ))}
       </div>
 
+      <CollectionPicker vocabulary={vocabulary} fresh={vocabularyFresh} error={vocabularyError}
+        showOutdated={showOutdated} keyword={keyword} onSelect={onKeywordChange} />
+
       {keyword && (
-        <div role="group" aria-label="Keyword filter" className="mt-3 flex items-center gap-2 px-1 text-sm">
-          <span className="text-stone-500 dark:text-stone-400">Keyword</span>
-          <span className="inline-flex min-h-11 items-center rounded-full bg-indigo-700 pl-3.5 font-medium text-white dark:bg-indigo-600">
-            {keyword}
+        <div role="group" aria-label="Keyword filter" className="mt-3 flex min-w-0 items-center gap-2 px-1 text-sm">
+          <span className="shrink-0 text-stone-500 dark:text-stone-400">Collection</span>
+          <span className="inline-flex min-h-11 min-w-0 items-center rounded-2xl bg-indigo-700 pl-3.5 font-medium text-white dark:bg-indigo-600">
+            <span className="py-2 [overflow-wrap:anywhere]">{keyword}</span>
             <button
               type="button"
               onClick={() => onKeywordChange(null)}
               aria-label={`Clear keyword filter ${keyword}`}
-              className="flex h-11 w-11 items-center justify-center rounded-full hover:bg-indigo-800"
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full hover:bg-indigo-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500"
             >
               <CloseIcon />
             </button>
@@ -183,7 +193,7 @@ export function RecallTab({
               ? CATEGORY_LABELS[category]
               : "Recent"}
         </h2>
-        <label className="flex items-center gap-2 text-sm text-stone-500 dark:text-stone-400">
+        <label className="flex min-h-11 items-center gap-2 text-sm text-stone-500 dark:text-stone-400">
           <input
             type="checkbox"
             checked={showOutdated}
@@ -222,6 +232,7 @@ export function RecallTab({
         <p className="px-1 text-sm text-stone-500">{recent.error}</p>
       ) : (
         <>
+          {recent.loading && recent.memories.length === 0 && <p role="status" className="px-1 text-sm text-stone-500 dark:text-stone-400">Loading…</p>}
           {showFaces && <PeopleGrid archived={showOutdated} refreshKey={refreshKey} keyword={keyword} onOpen={onOpen} />}
           <MemoryList memories={recentMemories} onOpen={onOpen} />
           {!recent.loading && recent.memories.length === 0 && (

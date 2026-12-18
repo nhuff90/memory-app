@@ -11,6 +11,7 @@ import { SettingsSheet } from "./components/SettingsSheet";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { useKeywordVocabulary } from "./lib/hooks";
 import { keywordFilterAfterRename } from "./lib/keywords";
+import { collectionFilterAfterRefresh } from "./lib/collections";
 import { useOutboxSync } from "./lib/outbox";
 import { widgetTab } from "./lib/widget";
 
@@ -84,7 +85,11 @@ export default function App() {
 
   const changed = useCallback(() => setRefreshKey((key) => key + 1), []);
   useOutboxSync(auth === "in", changed);
-  const { vocabulary, error: vocabularyError } = useKeywordVocabulary(refreshKey, auth === "in");
+  const { vocabulary, error: vocabularyError, fresh: vocabularyFresh } = useKeywordVocabulary(refreshKey, auth === "in");
+  const currentKeyword = collectionFilterAfterRefresh(keywordFilter, vocabulary, vocabularyFresh);
+  useEffect(() => {
+    setKeywordFilter((filter) => collectionFilterAfterRefresh(filter, vocabulary, vocabularyFresh));
+  }, [vocabulary, vocabularyFresh]);
   const closeMemory = useCallback(() => setOpenMemory(null), []);
   const closeSettings = useCallback(() => setSettingsOpen(false), []);
   /** After a keyword rename or merge: refetch the vocabulary and lists, and move a Recall filter on it to the new spelling. */
@@ -172,7 +177,10 @@ export default function App() {
             inputRef={recallInput}
             refreshKey={refreshKey}
             aiEnabled={me?.aiEnabled ?? false}
-            keyword={keywordFilter}
+            keyword={currentKeyword}
+            vocabulary={vocabulary}
+            vocabularyFresh={vocabularyFresh}
+            vocabularyError={vocabularyError}
             onKeywordChange={setKeywordFilter}
             onOpen={setOpenMemory}
           />

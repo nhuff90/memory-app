@@ -155,8 +155,10 @@ function cachedVocabulary(): KeywordUsage[] {
  * The user's keyword vocabulary for suggestions, refreshed whenever memories change. Suggestions are optional:
  * on failure (offline, older server) the last cached vocabulary is used and capture keeps working.
  */
-export function useKeywordVocabulary(refreshKey: number, active: boolean): { vocabulary: KeywordUsage[]; error: string | null } {
-  const [state, setState] = useState(() => ({ vocabulary: cachedVocabulary(), error: null as string | null }));
+export function useKeywordVocabulary(refreshKey: number, active: boolean): { vocabulary: KeywordUsage[]; error: string | null; fresh: boolean } {
+  const [state, setState] = useState(() => ({
+    vocabulary: cachedVocabulary(), error: null as string | null, loadedAt: null as number | null,
+  }));
   useEffect(() => {
     if (!active) return;
     const controller = new AbortController();
@@ -169,15 +171,15 @@ export function useKeywordVocabulary(refreshKey: number, active: boolean): { voc
         } catch {
           // Storage full or unavailable: suggestions still work for this session.
         }
-        setState({ vocabulary, error: null });
+        setState({ vocabulary, error: null, loadedAt: refreshKey });
       },
       (caught: unknown) => {
-        if (!controller.signal.aborted) setState((previous) => ({ vocabulary: previous.vocabulary, error: errorMessage(caught) }));
+        if (!controller.signal.aborted) setState((previous) => ({ ...previous, error: errorMessage(caught), loadedAt: null }));
       },
     );
     return () => controller.abort();
   }, [refreshKey, active]);
-  return state;
+  return { ...state, fresh: active && state.loadedAt === refreshKey && state.error === null };
 }
 
 /** Grows a textarea to fit its text. */
