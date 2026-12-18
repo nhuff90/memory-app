@@ -15,6 +15,8 @@ import type {
 } from "../../shared/types";
 import { keywordKey, keywordsError } from "../../shared/keywords";
 import type { EditedRecipeCard } from "../../shared/recipe";
+import { parseAskScope, type AskScope } from "../../shared/askScope";
+import { parseRecipePreview, recallAskBlocker } from "./lib/intelligentRecall";
 
 /**
  * Older servers send photos without `text`. A missing, non-string or whitespace-only value becomes null; real text
@@ -32,9 +34,12 @@ function normalizePhoto(photo: Photo): Photo {
  */
 export function normalizeMemory(raw: Memory): Memory {
   const memory = (raw ?? {}) as Partial<Memory>;
+  const { recipePreview: rawPreview, ...fields } = memory;
+  const recipePreview = parseRecipePreview(rawPreview);
   const strings = (value: unknown) => (Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : []);
   return {
-    ...(memory as Memory),
+    ...(fields as Memory),
+    ...(recipePreview === undefined ? {} : { recipePreview }),
     body: typeof memory.body === "string" ? memory.body : "",
     category: memory.category ?? null,
     categorySetByUser: memory.categorySetByUser === true,
@@ -120,6 +125,28 @@ export const askQuestion = async (question: string, signal?: AbortSignal) => {
   const response = await api<AskResponse>("/api/ask", { method: "POST", json: { question, timeZone: browserTimeZone() }, signal });
   return { ...response, usedIds: Array.isArray(response.usedIds) ? response.usedIds : [], results: normalizeList(response.results) };
 };
+
+/** One deliberate Ask action; scoped errors never fall back to the global endpoint. */
+export async function askRecallQuestion(
+  question: string,
+  options: { me: unknown; scope?: AskScope; signal?: AbortSignal },
+): Promise<AskResponse> {
+  let scope: AskScope | undefined;
+  try {
+    scope = parseAskScope(options.scope);
+  } catch {
+    throw new ApiError(0, "invalid_scope", "Choose a valid keyword, category or Pinned filter before asking.");
+  }
+  const blocker = recallAskBlocker(options.me, scope);
+  if (blocker) throw new ApiError(0, "ask_unavailable", blocker);
+  const trimmed = question.trim();
+  if (!trimmed) throw new ApiError(0, "invalid_question", "Enter a question before asking.");
+  if (scope === undefined) return askQuestion(trimmed, options.signal);
+  const response = await api<AskResponse>("/api/ask/scoped", {
+    method: "POST", json: { question: trimmed, timeZone: browserTimeZone(), scope }, signal: options.signal,
+  });
+  return { ...response, usedIds: Array.isArray(response.usedIds) ? response.usedIds : [], results: normalizeList(response.results) };
+}
 
 export const getKeywords = (signal?: AbortSignal) => api<unknown>("/api/keywords", { signal });
 
