@@ -6,7 +6,12 @@ export type AnswerState =
   | { question: string; status: "done"; response: AskResponse }
   | { question: string; status: "error"; message: string };
 
-export function AnswerCard({ state, onRetry }: { state: AnswerState; onRetry: () => void }) {
+export function AnswerCard({ state, scopeLabel, onRetry, onClearFilters }: {
+  state: AnswerState;
+  scopeLabel: string;
+  onRetry: () => void;
+  onClearFilters?: () => void;
+}) {
   const used = state.status === "done" ? state.response.usedIds.length : 0;
   return (
     <div
@@ -18,6 +23,7 @@ export function AnswerCard({ state, onRetry }: { state: AnswerState; onRetry: ()
         <SparkIcon className="text-sm" />
         Answer
       </p>
+      <p className="mt-1 text-sm text-indigo-800/70 [overflow-wrap:anywhere] dark:text-indigo-200/70">{scopeLabel}</p>
       {state.status === "loading" && (
         <div className="mt-3 space-y-2" aria-label="Thinking">
           <div className="h-3.5 w-4/5 animate-pulse rounded-full bg-indigo-200/80 dark:bg-indigo-900" />
@@ -34,6 +40,15 @@ export function AnswerCard({ state, onRetry }: { state: AnswerState; onRetry: ()
               From {used === 1 ? "the note" : `${used} notes`} highlighted below.
             </p>
           )}
+          {used === 0 && onClearFilters && (
+            <div className="mt-2 text-sm text-indigo-800 dark:text-indigo-200">
+              <p>No notes were cited for this answer. Try another question or clear the filters, then tap Ask again.</p>
+              <button type="button" onClick={onClearFilters}
+                className="mt-1 min-h-11 rounded-full px-3 font-semibold hover:bg-indigo-100 focus-visible:outline-2 focus-visible:outline-indigo-500 dark:hover:bg-indigo-900/50">
+                Clear filters
+              </button>
+            </div>
+          )}
         </>
       )}
       {state.status === "error" && (
@@ -42,7 +57,7 @@ export function AnswerCard({ state, onRetry }: { state: AnswerState; onRetry: ()
           <button
             type="button"
             onClick={onRetry}
-            className="shrink-0 rounded-full px-3 py-1.5 text-sm font-semibold text-indigo-700 hover:bg-indigo-100 dark:text-indigo-300 dark:hover:bg-indigo-900/50"
+            className="min-h-11 shrink-0 rounded-full px-3 py-1.5 text-sm font-semibold text-indigo-700 hover:bg-indigo-100 focus-visible:outline-2 focus-visible:outline-indigo-500 dark:text-indigo-300 dark:hover:bg-indigo-900/50"
           >
             Try again
           </button>

@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { CATEGORY_LABELS, type Category, type KeywordUsage, type Memory } from "../../../shared/types";
-import { askQuestion, errorMessage } from "../api";
+import { useLayoutEffect, useMemo, useState, type RefObject } from "react";
+import { CATEGORY_LABELS, type Category, type KeywordUsage, type Memory, type MeResponse } from "../../../shared/types";
 import { useRecent, useSearch } from "../lib/hooks";
-import { AnswerCard, type AnswerState } from "./AnswerCard";
+import { recallAskBlocker, recallContextKey, scopeFromRecallFilters } from "../lib/intelligentRecall";
+import { askScopeLabel, clearAskFilters, ScopedAskRequest, type ScopedAnswer } from "../lib/scopedAsk";
+import { AnswerCard } from "./AnswerCard";
 import { CloseIcon, SearchIcon, SparkIcon } from "./icons";
 import { MemoryList } from "./MemoryCard";
 import { PeopleGrid } from "./PeopleGrid";
@@ -18,7 +19,7 @@ function orList(items: string[]): string {
 export function RecallTab({
   inputRef,
   refreshKey,
-  aiEnabled,
+  me,
   keyword,
   vocabulary,
   vocabularyFresh,
@@ -28,7 +29,7 @@ export function RecallTab({
 }: {
   inputRef: RefObject<HTMLInputElement | null>;
   refreshKey: number;
-  aiEnabled: boolean;
+  me: MeResponse | null;
   /** One exact custom keyword filter, intersected with every other filter. */
   keyword: string | null;
   vocabulary: readonly KeywordUsage[];
@@ -42,52 +43,45 @@ export function RecallTab({
   const [selected, setSelected] = useState<Category | "pinned" | null>(null);
   const pinned = selected === "pinned";
   const category = pinned ? null : selected;
-  // Tagged with the refresh count it was asked at: once any memory changes, the answer may be stale.
-  const [asked, setAsked] = useState<{ state: AnswerState; refreshKey: number; keyword: string | null } | null>(null);
-  const asking = useRef<AbortController | null>(null);
+  const aiEnabled = me?.aiEnabled === true;
+  const filters = { keyword, selected };
+  const scope = scopeFromRecallFilters(filters);
+  const scopeLabel = askScopeLabel(filters);
+  const blocker = recallAskBlocker(me, scope);
+  const [asked, setAsked] = useState<ScopedAnswer | null>(null);
+  const [asking] = useState(() => new ScopedAskRequest(setAsked));
+  // Raw query/display spelling also invalidate: even an edit that normalizes identically starts afresh.
+  const contextKey = JSON.stringify([
+    recallContextKey({ ...filters, question: query, archived: showOutdated, refreshKey }), query, keyword, blocker,
+  ]);
   const search = useSearch(query, { archived: showOutdated, refreshKey, category, pinned, keyword });
   const recent = useRecent({ archived: showOutdated, refreshKey, category, pinned, keyword });
-  // Ask is never scoped to a filtered view, so say so whenever one is active.
-  const askLabel = pinned || keyword ? "Ask all memories" : "Ask";
-
-  // A new keyword (set here or from a memory) starts a fresh view: an answer from before no longer applies.
-  useEffect(() => {
-    asking.current?.abort();
-    setAsked(null);
-  }, [keyword]);
+  useLayoutEffect(() => {
+    asking.enter(contextKey);
+    return () => asking.invalidate();
+  }, [asking, contextKey]);
   const trimmed = query.trim();
   const searching = trimmed.length > 0;
   const showFaces = category === "people" && !searching;
   // Faces already appear in the grid above the list.
   const recentMemories = showFaces ? recent.memories.filter((memory) => memory.photos.length === 0) : recent.memories;
-  const answer = asked && asked.keyword === keyword && asked.refreshKey === refreshKey && asked.state.question === trimmed ? asked.state : null;
+  // Hide old data during render, before the new context's layout effect invalidates its request.
+  const answer = asked?.key === contextKey ? asked.state : null;
   const answered = answer?.status === "done" ? answer.response : null;
   const usedIds = useMemo(() => new Set(answered?.usedIds ?? []), [answered]);
 
-  useEffect(() => () => asking.current?.abort(), []);
-
   function ask() {
-    if (!trimmed) return;
-    asking.current?.abort();
-    const controller = new AbortController();
-    asking.current = controller;
-    const question = trimmed;
-    const settle = (state: AnswerState) => {
-      if (!controller.signal.aborted) setAsked({ state, refreshKey, keyword });
-    };
-    settle({ question, status: "loading" });
-    askQuestion(question, controller.signal).then(
-      (response) => settle({ question, status: "done", response }),
-      (error: unknown) => settle({ question, status: "error", message: errorMessage(error) }),
-    );
+    void asking.submit(contextKey, trimmed, { me, scope });
   }
 
   function changeQuery(next: string) {
+    if (next !== query) asking.invalidate();
     setQuery(next);
-    if (asked && next.trim() !== asked.state.question) {
-      asking.current?.abort();
-      setAsked(null);
-    }
+  }
+
+  function changeKeyword(next: string | null) {
+    if (next !== keyword) asking.invalidate();
+    onKeywordChange(next);
   }
 
   return (
@@ -99,48 +93,59 @@ export function RecallTab({
           if (aiEnabled) ask();
           inputRef.current?.blur();
         }}
-        className="relative"
       >
-        <SearchIcon className="pointer-events-none absolute top-1/2 left-4 -translate-y-1/2 text-lg text-stone-400" />
-        <input
-          ref={inputRef}
-          type="search"
-          value={query}
-          onChange={(event) => changeQuery(event.target.value)}
-          placeholder={aiEnabled ? "Search or ask a question" : "Search your memories"}
-          aria-label={aiEnabled ? "Search or ask a question" : "Search your memories"}
-          enterKeyHint={aiEnabled && searching ? "go" : "search"}
-          autoComplete="off"
-          autoCorrect="off"
-          className={`w-full rounded-2xl bg-white py-3 pl-11 text-base shadow-sm ring-1 ring-stone-200 outline-none placeholder:text-stone-400 focus:ring-2 focus:ring-indigo-500 dark:bg-stone-900 dark:ring-stone-800 [&::-webkit-search-cancel-button]:hidden ${
-            aiEnabled && searching ? (askLabel !== "Ask" ? "pr-48" : "pr-28") : "pr-11"
-          }`}
-        />
-        {query && (
-          <div className="absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center">
-            <button
-              type="button"
-              onClick={() => {
-                changeQuery("");
-                inputRef.current?.focus();
-              }}
-              className="rounded-full p-2 text-stone-400 hover:text-stone-600"
-              aria-label="Clear search"
-            >
-              <CloseIcon />
-            </button>
-            {aiEnabled && searching && (
+        <div className="relative">
+          <SearchIcon className="pointer-events-none absolute top-1/2 left-4 -translate-y-1/2 text-lg text-stone-400" />
+          <input
+            ref={inputRef}
+            type="search"
+            value={query}
+            onChange={(event) => changeQuery(event.target.value)}
+            placeholder={aiEnabled ? "Search or ask a question" : "Search your memories"}
+            aria-label={aiEnabled ? "Search or ask a question" : "Search your memories"}
+            aria-describedby="recall-ask-scope recall-ask-help"
+            enterKeyHint={!blocker && searching ? "go" : "search"}
+            autoComplete="off"
+            autoCorrect="off"
+            className="w-full min-w-0 rounded-2xl bg-white py-3 pr-11 pl-11 text-base shadow-sm ring-1 ring-stone-200 outline-none placeholder:text-stone-400 focus:ring-2 focus:ring-indigo-500 dark:bg-stone-900 dark:ring-stone-800 [&::-webkit-search-cancel-button]:hidden"
+          />
+          {query && (
+            <div className="absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center">
               <button
-                type="submit"
-                disabled={answer?.status === "loading"}
-                className="flex items-center gap-1 rounded-xl bg-indigo-700 py-1.5 pr-3 pl-2.5 text-sm font-semibold text-white hover:bg-indigo-800 disabled:opacity-60"
+                type="button"
+                onClick={() => {
+                  changeQuery("");
+                  inputRef.current?.focus();
+                }}
+                className="flex h-11 w-11 items-center justify-center rounded-full text-stone-400 hover:text-stone-600 focus-visible:outline-2 focus-visible:outline-indigo-500"
+                aria-label="Clear search"
               >
-                <SparkIcon />
-                {askLabel}
+                <CloseIcon />
               </button>
-            )}
-          </div>
-        )}
+            </div>
+          )}
+        </div>
+        <div className="mt-2 flex min-w-0 items-center gap-3 px-1">
+          <p id="recall-ask-scope" className="min-w-0 flex-1 text-sm text-stone-600 [overflow-wrap:anywhere] dark:text-stone-300">
+            Questions: {scopeLabel}
+          </p>
+          {aiEnabled && (
+            <button
+              type="submit"
+              disabled={!searching || !!blocker || answer?.status === "loading"}
+              aria-label={`Ask about ${scopeLabel}`}
+              aria-describedby="recall-ask-help"
+              className="flex min-h-11 shrink-0 items-center gap-1 rounded-xl bg-indigo-700 px-3 text-sm font-semibold text-white hover:bg-indigo-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 disabled:opacity-60 dark:bg-indigo-600 dark:hover:bg-indigo-500"
+            >
+              <SparkIcon />
+              Ask
+            </button>
+          )}
+        </div>
+        <p id="recall-ask-help" className="mt-1 px-1 text-sm text-stone-500 dark:text-stone-400">
+          {blocker}
+          {showOutdated && `${blocker ? " " : ""}Show outdated affects browsing only. Questions use current memories only.`}
+        </p>
       </form>
 
       <div role="group" aria-label="Show only" className="-mx-4 mt-3 flex gap-2 overflow-x-auto px-4 [scrollbar-width:none]">
@@ -149,7 +154,7 @@ export function RecallTab({
             key={filter ?? "all"}
             type="button"
             aria-pressed={selected === filter}
-            onClick={() => { setSelected(filter); asking.current?.abort(); setAsked(null); }}
+            onClick={() => { if (filter !== selected) asking.invalidate(); setSelected(filter); }}
             className={`shrink-0 rounded-full px-3.5 py-1.5 text-sm font-medium ring-1 transition ${
               selected === filter
                 ? "bg-indigo-700 text-white ring-indigo-700 dark:bg-indigo-600 dark:ring-indigo-600"
@@ -162,7 +167,7 @@ export function RecallTab({
       </div>
 
       <CollectionPicker vocabulary={vocabulary} fresh={vocabularyFresh} error={vocabularyError}
-        showOutdated={showOutdated} keyword={keyword} onSelect={onKeywordChange} />
+        showOutdated={showOutdated} keyword={keyword} onSelect={changeKeyword} />
 
       {keyword && (
         <div role="group" aria-label="Keyword filter" className="mt-3 flex min-w-0 items-center gap-2 px-1 text-sm">
@@ -171,7 +176,7 @@ export function RecallTab({
             <span className="py-2 [overflow-wrap:anywhere]">{keyword}</span>
             <button
               type="button"
-              onClick={() => onKeywordChange(null)}
+              onClick={() => changeKeyword(null)}
               aria-label={`Clear keyword filter ${keyword}`}
               className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full hover:bg-indigo-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500"
             >
@@ -181,11 +186,15 @@ export function RecallTab({
         </div>
       )}
 
-      {answer && <AnswerCard state={answer} onRetry={ask} />}
+      {answer && <AnswerCard state={answer} scopeLabel={scopeLabel} onRetry={ask}
+        onClearFilters={scope ? () => clearAskFilters(asking, (next) => {
+          changeKeyword(next.keyword);
+          setSelected(next.selected);
+        }) : undefined} />}
 
       <div className="mt-3 mb-2 flex items-center justify-between px-1">
         <h2 className="text-sm font-semibold text-stone-500 dark:text-stone-400">
-          {searching
+          {answered && answered.results.length > 0 ? "Sources in scope" : searching
             ? search.loading && search.results.length === 0
               ? "Searching…"
               : "Results"
@@ -197,7 +206,7 @@ export function RecallTab({
           <input
             type="checkbox"
             checked={showOutdated}
-            onChange={(event) => setShowOutdated(event.target.checked)}
+            onChange={(event) => { asking.invalidate(); setShowOutdated(event.target.checked); }}
             className="h-4 w-4 accent-indigo-700"
           />
           Show outdated
@@ -222,7 +231,7 @@ export function RecallTab({
                 ...(category ? ["tap All"] : []),
                 ...(keyword ? ["clear the keyword"] : []),
                 ...(showOutdated ? [] : ["turn on Show outdated"]),
-                ...(aiEnabled ? ["tap Ask"] : []),
+                ...(!blocker ? ["tap Ask"] : []),
               ])}
               .
             </p>

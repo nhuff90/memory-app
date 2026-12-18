@@ -177,7 +177,7 @@ export default function App() {
             key={widgetVisits.recall}
             inputRef={recallInput}
             refreshKey={refreshKey}
-            aiEnabled={me?.aiEnabled ?? false}
+            me={me}
             keyword={currentKeyword}
             vocabulary={vocabulary}
             vocabularyFresh={vocabularyFresh}

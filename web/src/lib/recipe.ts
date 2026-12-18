@@ -15,6 +15,7 @@ import { keywordsError, MAX_CUSTOM_KEYWORDS } from "../../../shared/keywords";
 import type { Memory } from "../../../shared/types";
 import { ApiError, formatRecipe, getRecipe, saveRecipe } from "../api";
 import { applyKeywordInput, type PillInput } from "./keywords";
+import { supportsScopedAsk } from "./intelligentRecall";
 
 export { ingredientGroups, recipeDetails } from "../../../shared/recipePresentation";
 
@@ -866,6 +867,8 @@ export const CLAUDE_SETTINGS_TEXT = {
   uses: "Ask and auto-tagging use",
   usesWithRecipes: "Ask, auto-tagging and recipe cards use",
   ask: "A question sends Claude up to 50 of your notes, the best matches first.",
+  scopedAsk: "A signed-in web question sends Claude at most 50 current notes within the selected collection, category or Pinned filters. Combined filters narrow the scope together. With no filters, it uses all current memories. Small scopes are sent in full; larger scopes use the best matches. Show outdated changes browsing only.",
+  webCorrections: "Signed-in web questions use saved manual recipe corrections as the current recipe facts. Siri Shortcuts still ask across current memories using the original notes, without web filters or manual recipe corrections; spoken responses are unchanged.",
   tagging: "Each new note is sent once to be tagged.",
   taggingAndRecipes:
     "Each new note is sent to be tagged. A new note saved with the Recipe keyword is sent one more time, text only, so Claude can format a copy as a recipe card. Your note stays as you wrote it.",
@@ -883,12 +886,16 @@ export interface ClaudeSettingsCopy {
 /**
  * The Claude section's explanation while Claude is on. A server with recipe-v1 also explains the extra text-only
  * call for notes saved with Recipe, how to format an earlier note, and that earlier notes aren't formatted by
- * themselves. Older servers keep the original copy.
+ * themselves. Scoped servers also disclose current-note limits and the unchanged Shortcuts boundary.
+ * Older servers keep the original copy.
  */
 export function claudeSettingsCopy(me: unknown): ClaudeSettingsCopy {
   const text = CLAUDE_SETTINGS_TEXT;
-  if (!supportsRecipes(me)) return { uses: text.uses, sending: [`${text.ask} ${text.tagging}`] };
-  return { uses: text.usesWithRecipes, sending: [`${text.ask} ${text.taggingAndRecipes}`, text.earlierRecipes] };
+  const scoped = supportsScopedAsk(me);
+  const ask = scoped ? text.scopedAsk : text.ask;
+  const boundary = scoped ? [text.webCorrections] : [];
+  if (!supportsRecipes(me)) return { uses: text.uses, sending: [`${ask} ${text.tagging}`, ...boundary] };
+  return { uses: text.usesWithRecipes, sending: [`${ask} ${text.taggingAndRecipes}`, text.earlierRecipes, ...boundary] };
 }
 
 /**
