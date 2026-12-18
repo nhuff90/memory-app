@@ -331,6 +331,7 @@ export function MemorySheet({
           busy={busy !== null}
           onEditOriginal={editOriginal}
           onEditedChange={setEditedRecipe}
+          onChanged={() => onChanged(memory)}
           onReopen={reopenSaved}
         />
       )}

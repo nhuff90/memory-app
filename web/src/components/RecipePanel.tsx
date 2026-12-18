@@ -33,6 +33,7 @@ export function RecipePanel({
   busy,
   onEditOriginal,
   onEditedChange,
+  onChanged,
   onReopen,
 }: {
   /** The `/api/me` response. */
@@ -47,6 +48,8 @@ export function RecipePanel({
   onEditOriginal: () => void;
   /** Protect saved corrections when the original note or Recipe keyword is changed. */
   onEditedChange: (edited: boolean) => void;
+  /** Refresh list previews and invalidate any answer after a confirmed card change. */
+  onChanged: () => void;
   /** Closes the sheet (with discard protection) so the saved note can be reopened. */
   onReopen: () => void;
 }) {
@@ -55,11 +58,13 @@ export function RecipePanel({
   const [view, setView] = useState<RecipeView>(initialRecipeView);
   const [checks, setChecks] = useState<IngredientChecks>(NO_INGREDIENT_CHECKS);
   const [editor, setEditor] = useState<{ card: SavedRecipeCard; revision: string } | null>(null);
+  const changed = useRef(onChanged);
+  useEffect(() => { changed.current = onChanged; }, [onChanged]);
 
   // One controller per mounted panel. Unmounting aborts the read in flight, clears the refresh timer and ignores any
   // late reply.
   useEffect(() => {
-    const instance = new RecipeController();
+    const instance = new RecipeController({ onChanged: () => changed.current() });
     controller.current = instance;
     const unsubscribe = instance.subscribe(setView);
     return () => {
@@ -132,6 +137,7 @@ export function RecipePanel({
 
       {card && (
         <div className="min-w-0">
+          {edited && <p className="mt-1 text-xs text-stone-500 dark:text-stone-400">Edited recipe · original note below</p>}
           {details.length > 0 && (
             <dl className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-sm leading-relaxed">
               {details.map(([label, value]) => (

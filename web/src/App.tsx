@@ -83,6 +83,7 @@ export default function App() {
     if (widgetVisits.remember || widgetVisits.recall) window.scrollTo(0, 0);
   }, [auth, widgetVisits]);
 
+  // Recipe corrections leave updatedAt alone. This explicit revision refreshes lists/search and invalidates Ask.
   const changed = useCallback(() => setRefreshKey((key) => key + 1), []);
   useOutboxSync(auth === "in", changed);
   const { vocabulary, error: vocabularyError, fresh: vocabularyFresh } = useKeywordVocabulary(refreshKey, auth === "in");

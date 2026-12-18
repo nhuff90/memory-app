@@ -316,6 +316,8 @@ interface ActiveContext {
 }
 
 export interface RecipeControllerOptions {
+  /** A confirmed card change, never the initial GET or an unconfirmed save. */
+  onChanged?: () => void;
   client?: RecipeClient;
   scheduler?: RecipeScheduler;
   intervalMs?: number;
@@ -330,6 +332,8 @@ export interface RecipeControllerOptions {
  * previous memory's or an older request's reply never replaces a newer one.
  */
 export class RecipeController {
+  private readonly onChanged: () => void;
+  private lastReadyCard: string | null = null;
   private readonly client: RecipeClient;
   private readonly scheduler: RecipeScheduler;
   private readonly intervalMs: number;
@@ -351,6 +355,7 @@ export class RecipeController {
   private disposed = false;
 
   constructor(options: RecipeControllerOptions = {}) {
+    this.onChanged = options.onChanged ?? (() => {});
     this.client = options.client ?? apiClient;
     this.scheduler = options.scheduler ?? globalScheduler;
     this.intervalMs = options.intervalMs ?? RECIPE_REFRESH_INTERVAL_MS;
@@ -393,7 +398,10 @@ export class RecipeController {
       return Promise.resolve();
     }
     this.cancel();
-    if (!sameVersion) this.lastValidStatus = null;
+    if (!sameVersion) {
+      this.lastValidStatus = null;
+      this.lastReadyCard = null;
+    }
     this.update(sameVersion ? { activity: "none", refreshScheduled: false } : freshView(context.memoryId, context.updatedAt));
     return context.active ? this.read(false) : Promise.resolve();
   }
@@ -512,6 +520,12 @@ export class RecipeController {
     // A reply for another saved version: the note changed elsewhere (or the reply is stale). Never shown.
     if (response.updatedAt !== context.updatedAt) return this.fail(RECIPE_ERRORS.changed, true);
     const pending = response.state.status === "pending";
+    const readyCard = response.state.status === "ready" ? JSON.stringify(response.state.card) : null;
+    const changed = readyCard !== null && (
+      formatted || (this.lastValidStatus !== null && this.lastValidStatus !== "ready") ||
+      (this.lastReadyCard !== null && this.lastReadyCard !== readyCard)
+    );
+    if (readyCard !== null) this.lastReadyCard = readyCard;
     // Only new work gets a fresh set of automatic refreshes: one just asked for, or a card whose last valid state for
     // this saved version wasn't pending. A new saved version starts at zero in `open`. Pending again after an invalid
     // reply or a failed request is the same work, so the budget it used stays used.
@@ -527,6 +541,7 @@ export class RecipeController {
       refreshLimitReached: pending && automaticRefreshes >= this.maxAutomaticRefreshes,
     });
     this.scheduleRefresh();
+    if (changed) this.onChanged();
   }
 
   /**

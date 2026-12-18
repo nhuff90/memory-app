@@ -4,6 +4,7 @@ import type { RecipeCard, RecipeState } from "../../../shared/recipe";
 import { ApiError, formatRecipe, getRecipe, onUnauthorized } from "../api";
 import { applyKeywordInput, type PillInput } from "./keywords";
 import { prepareRecipeEdit, recipeDraft } from "./recipeEdit";
+import { recallContextKey } from "./intelligentRecall";
 import {
   canFormatRecipe,
   CLAUDE_SETTINGS_TEXT,
@@ -1252,6 +1253,93 @@ describe("manual recipe edits", () => {
     expect(controller.getView().revision).toBeUndefined();
     await controller.save(revision, edit);
     expect(server.methods()).toEqual(["GET", "PUT", "GET"]);
+  });
+});
+
+describe("recipe changes refresh recall", () => {
+  const originalCard = { ...card, title: "Autumn soup", ingredients: ["6 cups stock"] };
+  const corrected = { ...originalCard, title: "Fennel bisque", ingredients: ["4 cups stock"], ingredientHeadings: [] };
+  const revision = "a".repeat(64);
+  const next = "b".repeat(64);
+  const original = reply({ status: "ready", card: originalCard }, { revision });
+  // The wire keeps edited headings in the envelope for recipe-v1 compatibility.
+  const saved = reply({ status: "ready", card: { ...originalCard, title: corrected.title, ingredients: corrected.ingredients } },
+    { revision: next, ingredientHeadings: [] });
+
+  it("invalidates previous answers once on confirmed save at unchanged updatedAt, never on initial GET or no-op", async () => {
+    let refreshKey = 0;
+    const onChanged = vi.fn(() => { refreshKey++; });
+    const client = { read: vi.fn().mockResolvedValue(original), format: vi.fn(), save: vi.fn().mockResolvedValue(saved) };
+    const controller = new RecipeController({ client, onChanged });
+    await controller.open(context({ me: ME_AI_OFF }));
+    await controller.open(context({ me: { ...ME_AI_OFF } }));
+    expect(onChanged).not.toHaveBeenCalled();
+    const answerContext = () => recallContextKey({ question: "Soup?", selected: null, keyword: "Recipe", archived: false, refreshKey });
+    const before = answerContext();
+    expect(await controller.save(revision, corrected)).toBeNull();
+    expect(controller.getView()).toMatchObject({ updatedAt: SAVED_AT, state: { status: "ready", card: corrected } });
+    expect(answerContext()).not.toBe(before);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    client.read.mockResolvedValue(saved);
+    await controller.refresh();
+    expect(await controller.save(next, corrected)).toBeNull();
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(client.read).toHaveBeenCalledTimes(2);
+    expect(client.save).toHaveBeenCalledTimes(2);
+    expect(client.format).not.toHaveBeenCalled();
+    controller.dispose();
+  });
+
+  it("waits for confirmation after a lost save response and refreshes once on its idempotent retry", async () => {
+    const onChanged = vi.fn();
+    const client = { read: vi.fn().mockResolvedValue(original), format: vi.fn(), save: vi.fn()
+      .mockRejectedValueOnce(new TypeError("Lost response after server saved"))
+      .mockResolvedValueOnce({ ...saved, revision: "malformed" }).mockResolvedValue(saved) };
+    const controller = new RecipeController({ client, onChanged });
+    await controller.open(context());
+    expect(await controller.save(revision, corrected)).toMatch(/connection/);
+    expect(await controller.save(revision, corrected)).toMatch(/confirm/);
+    expect(onChanged).not.toHaveBeenCalled();
+    expect(controller.getView().state).toEqual({ status: "ready", card: originalCard });
+    expect(await controller.save(revision, corrected)).toBeNull();
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(await controller.save(revision, corrected)).toMatch(/changed elsewhere/);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(client.save).toHaveBeenCalledTimes(3);
+    expect(client.format).not.toHaveBeenCalled();
+    controller.dispose();
+  });
+
+  it("refreshes once when pending becomes ready, including recovery after an invalid read", async () => {
+    const onChanged = vi.fn();
+    const client = { read: vi.fn().mockResolvedValueOnce(reply(PENDING)).mockResolvedValueOnce({ broken: true }).mockResolvedValue(saved),
+      format: vi.fn(), save: vi.fn() };
+    const controller = new RecipeController({ client, onChanged });
+    await controller.open(context({ me: ME_AI_OFF }));
+    expect(onChanged).not.toHaveBeenCalled();
+    await controller.refresh();
+    expect(onChanged).not.toHaveBeenCalled();
+    await controller.refresh();
+    await controller.refresh();
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(client.format).not.toHaveBeenCalled();
+    expect(client.save).not.toHaveBeenCalled();
+    controller.dispose();
+  });
+
+  it("ignores late saves for a different memory and resets observation without refreshing on its initial GET", async () => {
+    const late = deferred<unknown>();
+    const onChanged = vi.fn();
+    const client = { read: vi.fn().mockResolvedValueOnce(original).mockResolvedValueOnce({ ...saved, memoryId: 99 }),
+      format: vi.fn(), save: vi.fn().mockReturnValue(late.promise) };
+    const controller = new RecipeController({ client, onChanged });
+    await controller.open(context());
+    const saving = controller.save(revision, corrected);
+    await controller.open(context({ memoryId: 99 }));
+    late.resolve(saved);
+    expect(await saving).toMatch(/changed elsewhere/);
+    expect(onChanged).not.toHaveBeenCalled();
+    controller.dispose();
   });
 });
 

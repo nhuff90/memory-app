@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObje
 import type { Category, KeywordUsage, Memory } from "../../../shared/types";
 import { errorMessage, getKeywords, listMemories, searchMemories } from "../api";
 import { readVocabulary } from "./keywords";
+import { RecallRequestScope } from "./intelligentRecall";
 
 /** Newest memories first, a page at a time. Reloads from the top whenever `refreshKey` changes. */
 export function useRecent({
@@ -29,10 +30,13 @@ export function useRecent({
   const scope = JSON.stringify([archived, category, photos, pinned, keyword]);
   const [listedScope, setListedScope] = useState<string | null>(null);
   const loadedScope = useRef<string | null>(null);
-  const generation = useRef(0);
+  const requests = useRef(new RecallRequestScope());
+  const requestKey = JSON.stringify([scope, limit, refreshKey]);
+  const paging = useRef(false);
 
-  useEffect(() => {
-    const current = ++generation.current;
+  useLayoutEffect(() => {
+    const request = requests.current.begin(requestKey);
+    paging.current = false;
     setListedScope(scope);
     setLoading(true);
     // A refresh keeps the current cards on screen until the new page arrives; only a new filter clears them.
@@ -44,38 +48,42 @@ export function useRecent({
     }
     listMemories({ archived, limit, category, photos, pinned, keyword })
       .then((page) => {
-        if (current !== generation.current) return;
+        if (!request.isCurrent()) return;
         setMemories(page.memories);
         setCursor(page.nextCursor);
         setError(null);
       })
       .catch((caught: unknown) => {
-        if (current === generation.current) setError(errorMessage(caught));
+        if (request.isCurrent()) setError(errorMessage(caught));
       })
       .finally(() => {
-        if (current === generation.current) setLoading(false);
+        if (request.isCurrent()) setLoading(false);
       });
-    return () => { generation.current++; };
-  }, [archived, refreshKey, limit, category, photos, pinned, keyword, scope]);
+    return request.cancel;
+  }, [archived, refreshKey, limit, category, photos, pinned, keyword, scope, requestKey]);
 
   const loadMore = useCallback(async () => {
-    if (!cursor) return;
-    const current = generation.current;
+    if (!requests.current.canPaginate(requestKey, { cursor, loading, paging: paging.current })) return;
+    const request = requests.current.capture(requestKey);
+    paging.current = true;
     setLoading(true);
     try {
       const page = await listMemories({ cursor, archived, limit, category, photos, pinned, keyword });
-      if (current !== generation.current) return;
+      if (!request.isCurrent()) return;
       setMemories((previous) => {
         const seen = new Set(previous.map((memory) => memory.id));
         return [...previous, ...page.memories.filter((memory) => !seen.has(memory.id))];
       });
       setCursor(page.nextCursor);
     } catch (caught) {
-      if (current === generation.current) setError(errorMessage(caught));
+      if (request.isCurrent()) setError(errorMessage(caught));
     } finally {
-      if (current === generation.current) setLoading(false);
+      if (request.isCurrent()) {
+        paging.current = false;
+        setLoading(false);
+      }
     }
-  }, [cursor, archived, limit, category, photos, pinned, keyword]);
+  }, [cursor, archived, limit, category, photos, pinned, keyword, loading, requestKey]);
 
   // A new filter renders before its effect runs. Never expose the previous filter's cards in that render.
   return listedScope === scope
@@ -110,11 +118,13 @@ export function useSearch(
   const trimmed = query.trim();
   const scope = JSON.stringify([trimmed, archived, strict, limit, category, pinned, keyword]);
   const [state, setState] = useState<SearchState & { scope: string }>({ ...IDLE, scope: "" });
+  const requests = useRef(new RecallRequestScope());
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const request = requests.current.begin(JSON.stringify([scope, refreshKey]));
     if (!trimmed) {
       setState({ ...IDLE, scope });
-      return;
+      return request.cancel;
     }
     const controller = new AbortController();
     // A refresh keeps the current results on screen; only a new query or filter clears them.
@@ -126,13 +136,14 @@ export function useSearch(
     const timer = setTimeout(() => {
       searchMemories(trimmed, { archived, strict, limit, category, pinned, keyword, signal: controller.signal })
         .then((response) => {
-          if (!controller.signal.aborted) setState({ results: response.results, query: trimmed, loading: false, error: null, scope });
+          if (request.isCurrent()) setState({ results: response.results, query: trimmed, loading: false, error: null, scope });
         })
         .catch((caught: unknown) => {
-          if (!controller.signal.aborted) setState((previous) => ({ ...previous, loading: false, error: errorMessage(caught) }));
+          if (request.isCurrent()) setState((previous) => ({ ...previous, loading: false, error: errorMessage(caught) }));
         });
     }, delay);
     return () => {
+      request.cancel();
       clearTimeout(timer);
       controller.abort();
     };

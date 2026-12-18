@@ -1,4 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { MemoryCard } from "../components/MemoryCard";
+import { buildRecipePreview } from "../../../shared/recipeRecall";
+import { RecallRequestScope, recipeListPresentation } from "./intelligentRecall";
 import type { AskScope } from "../../../shared/askScope";
 import { MAX_CUSTOM_KEYWORD_LENGTH } from "../../../shared/keywords";
 import { MAX_RECIPE_PREVIEW_DETAIL, MAX_RECIPE_PREVIEW_EXCERPT, MAX_RECIPE_PREVIEW_TITLE } from "../../../shared/recipeRecall";
@@ -21,6 +26,157 @@ function fakeFetch(body: unknown = answer, status = 200) {
   return fetch;
 }
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); onUnauthorized(() => {}); });
+
+describe("current recipe list display", () => {
+  const body = "Autumn soup\nSoup:\n6 cups stock\nSimmer.";
+  const corrected = { title: "Fennel bisque", servings: "Yield: 4 bowls", prepTime: "Prep time: 10 min",
+    cookTime: "Cook time: 20 min", ingredients: ["4 cups stock"], steps: ["Simmer."], notes: [], ingredientHeadings: [] };
+  const display = (query = "", card = corrected) => {
+    const recipePreview = buildRecipePreview(card, body, query);
+    return { model: recipeListPresentation(recipePreview, body, query),
+      html: renderToStaticMarkup(createElement(MemoryCard, { memory: { ...memory, body, recipePreview }, query, onOpen: () => {} })) };
+  };
+
+  it("leads lists and Ask sources with current facts and keeps old quantities out of search cards", () => {
+    const list = display();
+    expect(list.model).toMatchObject({ title: "Fennel bisque", edited: true, excerpt: null, originalMatch: false,
+      details: [["Yield", "4 bowls"], ["Prep time", "10 min"], ["Cook time", "20 min"]] });
+    expect(list.html).toContain("Fennel bisque");
+    expect(list.html).toContain("Edited recipe");
+    expect(list.html).not.toContain("Autumn soup");
+    expect(list.html).not.toContain("6 cups");
+    const match = display("4 cups");
+    expect(match.model?.excerpt).toBe("4 cups stock");
+    expect(match.html).toContain("<mark");
+    expect(match.html).not.toContain("6 cups");
+    for (const query of ["Autumn", "6 cups"]) {
+      const old = display(query);
+      expect(old.model?.originalMatch).toBe(true);
+      expect(old.html).toContain("Matches original note");
+      expect(old.html).not.toContain("6 cups");
+      expect(old.html).not.toContain("Autumn soup");
+    }
+  });
+
+  it("handles missing details, one section and no headings without borrowing original facts", () => {
+    for (const ingredientHeadings of [[], [{ start: 0, heading: "Soup" }]]) {
+      const card = { ...corrected, title: "", servings: "", prepTime: "", cookTime: "", ingredientHeadings };
+      const recipePreview = buildRecipePreview(card, body, "4 cups");
+      expect(recipeListPresentation(recipePreview, body, "4 cups")).toMatchObject({ title: "Recipe", details: [], excerpt: "4 cups stock" });
+    }
+    expect(recipeListPresentation({ ...preview, title: "  " }, body, "")?.title).toBe("Recipe");
+  });
+
+  it("keeps Unicode and HTML-like input as highlighted React text, and labels details once", () => {
+    const shown = display("", { ...corrected, title: "茴香 🥣 <img src=x onerror=alert(1)>", servings: "Yield：4 碗" });
+    expect(shown.html).toContain("茴香 🥣 &lt;img");
+    expect(shown.html).not.toContain("<img src=x");
+    expect(shown.model?.details[0]).toEqual(["Yield", "4 碗"]);
+    expect(shown.html.match(/Yield/g)).toHaveLength(1);
+    expect(display("茴香", { ...corrected, title: "茴香 🥣" }).html).toContain("<mark");
+  });
+
+  it("preserves the ordinary/photo layout for old servers and malformed previews", () => {
+    const photo = { id: 3, memoryId: memory.id, mime: "image/jpeg", width: 10, height: 10,
+      caption: "Garden 🥕", text: "Fennel seeds", createdAt: 1 };
+    for (const recipePreview of [undefined, { ...preview, edited: "yes" }, {}]) {
+      const normalized = normalizeMemory({ ...memory, body: "", photos: [photo], recipePreview } as Memory);
+      const html = renderToStaticMarkup(createElement(MemoryCard, { memory: normalized, query: "Fennel", onOpen: () => {} }));
+      expect(html).toContain("Garden 🥕");
+      expect(html).toContain("In photo:");
+      expect(html).toContain("<mark");
+      expect(html).toContain("<img");
+      expect(html).not.toContain("Edited recipe");
+      expect(recipeListPresentation(recipePreview, body, "")).toBeNull();
+    }
+    const html = renderToStaticMarkup(createElement(MemoryCard, { memory: { ...memory, body }, onOpen: () => {} }));
+    expect(html).toContain("Autumn soup");
+    expect(html).toContain("6 cups stock");
+    const withPhoto = normalizeMemory({ ...memory, body, photos: [photo], recipePreview: buildRecipePreview(corrected, body) });
+    expect(renderToStaticMarkup(createElement(MemoryCard, { memory: withPhoto, query: "seeds", onOpen: () => {} }))).toContain("In photo:");
+  });
+});
+
+describe("list and search request generations", () => {
+  it("allows the displayed cursor after a failed same-filter refresh, rejecting superseded pages", async () => {
+    const requests = new RecallRequestScope();
+    const fetch = fakeFetch({ memories: [memory], nextCursor: "next-page" });
+    const initial = requests.begin("Recipe:0");
+    const first = await listMemories({ keyword: "Recipe" });
+    expect(initial.isCurrent()).toBe(true);
+    let visible = first.memories;
+    const page = { cursor: first.nextCursor, loading: false, paging: false };
+    const earlierPage = requests.capture("Recipe:0");
+
+    requests.begin("Recipe:1");
+    page.loading = true;
+    expect(requests.canPaginate("Recipe:1", page)).toBe(false);
+    fetch.mockRejectedValueOnce(new TypeError("Connection lost during refresh"));
+    await expect(listMemories({ keyword: "Recipe" })).rejects.toMatchObject({ code: "offline" });
+    page.loading = false;
+    expect(visible).toEqual([memory]);
+    expect(page.cursor).toBe("next-page");
+    expect(requests.canPaginate("Recipe:1", page)).toBe(true);
+    expect(requests.canPaginate("Recipe:0", page)).toBe(false);
+    expect(earlierPage.isCurrent()).toBe(false);
+
+    const pagination = requests.capture("Recipe:1");
+    page.paging = true;
+    expect(requests.canPaginate("Recipe:1", page)).toBe(false);
+    const nextMemory = { ...memory, id: 2, body: "Another recipe" };
+    fetch.mockResolvedValueOnce(json({ memories: [nextMemory], nextCursor: null }));
+    const nextPage = await listMemories({ keyword: "Recipe", cursor: page.cursor });
+    expect(fetch.mock.calls[2]![0]).toContain("cursor=next-page");
+    expect(pagination.isCurrent()).toBe(true);
+    if (pagination.isCurrent()) visible = [...visible, ...nextPage.memories];
+    expect(visible.map((item) => item.id)).toEqual([1, 2]);
+
+    requests.begin("Recipe:2");
+    expect(pagination.isCurrent()).toBe(false);
+    const beforeNavigation = requests.capture("Recipe:2");
+    requests.begin("Garden:2");
+    expect(beforeNavigation.isCurrent()).toBe(false);
+    expect(requests.canPaginate("Recipe:2", { ...page, paging: false })).toBe(false);
+    // A collection change clears the old cards and cursor, even if its first request fails.
+    expect(requests.canPaginate("Garden:2", { cursor: null, loading: false, paging: false })).toBe(false);
+    requests.begin("Recipe:2");
+    expect(beforeNavigation.isCurrent()).toBe(false);
+  });
+
+  it("ignores slow earlier responses and pagination after correction or collection change", async () => {
+    const requests = new RecallRequestScope();
+    let visible = "Autumn soup: 6 cups";
+    const start = (key: string) => {
+      const ticket = requests.begin(key);
+      let finish!: (value: string) => void;
+      const promise = new Promise<string>((resolve) => { finish = resolve; }).then((value) => {
+        if (ticket.isCurrent()) visible = value;
+      });
+      return { ticket, promise, finish };
+    };
+    const old = start("Recipe:0");
+    const oldPage = requests.capture("Recipe:0");
+    const saved = start("Recipe:1");
+    old.ticket.cancel(); // A late cleanup cannot cancel the new refresh.
+    saved.finish("Fennel bisque: 4 cups");
+    await saved.promise;
+    old.finish("Autumn soup: 6 cups");
+    await old.promise;
+    expect(visible).toBe("Fennel bisque: 4 cups");
+    expect(oldPage.isCurrent()).toBe(false);
+    const other = start("Garden:1");
+    expect(saved.ticket.isCurrent()).toBe(false);
+    other.finish("Garden");
+    await other.promise;
+    expect(visible).toBe("Garden");
+    const back = start("Recipe:1");
+    expect(saved.ticket.isCurrent()).toBe(false);
+    expect(requests.matches("Garden:1")).toBe(false);
+    const page = requests.capture("Recipe:1");
+    back.ticket.cancel();
+    expect(page.isCurrent()).toBe(false);
+  });
+});
 
 describe("optional recipe previews", () => {
   const malformed: unknown[] = [

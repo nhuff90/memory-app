@@ -4,6 +4,48 @@ import {
   MAX_RECIPE_PREVIEW_DETAIL, MAX_RECIPE_PREVIEW_EXCERPT, MAX_RECIPE_PREVIEW_TITLE, type RecipePreview,
 } from "../../../shared/recipeRecall";
 import type { Category } from "../../../shared/types";
+import { recipeDetails } from "../../../shared/recipePresentation";
+import { highlightParts } from "./format";
+
+/** Current card facts lead; an original-note match is labelled without repeating obsolete instructions. */
+export function recipeListPresentation(value: unknown, body: string, query: string) {
+  const preview = parseRecipePreview(value);
+  if (!preview) return null;
+  const title = preview.title.trim() || "Recipe";
+  const details = recipeDetails({ title: preview.title, servings: preview.yield, prepTime: preview.prepTime,
+    cookTime: preview.cookTime, ingredients: [], steps: [], notes: [] });
+  const excerpt = query.trim() ? preview.excerpt?.trim() || null : null;
+  const shown = [preview.title, ...details.map(([label, value]) => `${label}: ${value}`), excerpt ?? ""].join("\n");
+  const matches = (text: string) => highlightParts(text, query).some((part) => part.match);
+  return { title, details, excerpt, edited: preview.edited, shown,
+    originalMatch: !excerpt && !matches(shown) && matches(body) };
+}
+
+/** A request belongs to one committed filter/refresh generation, including A → B → A navigation. */
+export class RecallRequestScope {
+  private current: { key: string } | null = null;
+
+  begin(key: string) {
+    const token = { key };
+    this.current = token;
+    return {
+      isCurrent: () => this.current === token,
+      cancel: () => { if (this.current === token) this.current = null; },
+    };
+  }
+
+  matches(key: string): boolean { return this.current?.key === key; }
+
+  /** A failed same-filter refresh leaves its displayed cursor usable in the new generation. */
+  canPaginate(key: string, page: { cursor: string | null; loading: boolean; paging: boolean }): boolean {
+    return Boolean(page.cursor) && !page.loading && !page.paging && this.matches(key);
+  }
+
+  capture(key: string) {
+    const token = this.current;
+    return { isCurrent: () => token !== null && token.key === key && this.current === token };
+  }
+}
 
 /** A preview is optional and display-only. Keep valid fields verbatim; discard a malformed preview as a unit. */
 export function parseRecipePreview(value: unknown): RecipePreview | undefined {

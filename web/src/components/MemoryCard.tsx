@@ -1,6 +1,7 @@
 import { photoUrl, type Memory } from "../../../shared/types";
 import { formatWhen, highlightParts, photoTextSnippet } from "../lib/format";
 import { Highlight } from "./Highlight";
+import { recipeListPresentation } from "../lib/intelligentRecall";
 
 /**
  * Where a search matched in a photo's text, for a card whose shown text (body or captions) has no match: the snippet
@@ -29,13 +30,14 @@ export function MemoryCard({
   highlighted?: boolean;
 }) {
   const extraPhotos = memory.photos.length - 4;
+  const recipe = recipeListPresentation(memory.recipePreview, memory.body, query);
   const captions = memory.body
     ? ""
     : memory.photos
         .map((photo) => photo.caption)
         .filter(Boolean)
         .join(" ");
-  const inPhoto = photoTextMatch(memory, memory.body || captions, query);
+  const inPhoto = photoTextMatch(memory, recipe ? recipe.shown : memory.body || captions, query);
   return (
     <button
       type="button"
@@ -44,12 +46,27 @@ export function MemoryCard({
         highlighted ? "ring-2 ring-indigo-500" : "ring-stone-200 dark:ring-stone-800"
       }`}
     >
-      {memory.body && (
+      {recipe && (
+        <div className="break-words">
+          <p className="text-[15px] leading-snug font-semibold"><Highlight text={recipe.title} query={query} /></p>
+          {recipe.edited && <p className="mt-0.5 text-xs text-stone-500 dark:text-stone-400">Edited recipe</p>}
+          {recipe.details.length > 0 && (
+            <p className="mt-1 text-sm text-stone-600 dark:text-stone-300">
+              {recipe.details.map(([label, value], index) => (
+                <span key={label}>{index > 0 && " · "}{label}: <Highlight text={value} query={query} /></span>
+              ))}
+            </p>
+          )}
+          {recipe.excerpt && <p className="mt-1 line-clamp-3 text-[15px] leading-snug"><Highlight text={recipe.excerpt} query={query} /></p>}
+          {recipe.originalMatch && <p className="mt-1 text-sm text-stone-500 dark:text-stone-400">Matches original note · open to view</p>}
+        </div>
+      )}
+      {!recipe && memory.body && (
         <p className="line-clamp-5 text-[15px] leading-snug break-words whitespace-pre-wrap">
           <Highlight text={memory.body} query={query} />
         </p>
       )}
-      {captions && (
+      {!recipe && captions && (
         <p className="line-clamp-3 text-[15px] leading-snug break-words text-stone-500 dark:text-stone-400">
           <Highlight text={captions} query={query} />
         </p>
@@ -60,7 +77,7 @@ export function MemoryCard({
         </p>
       )}
       {memory.photos.length > 0 && (
-        <div className={`flex gap-2 ${memory.body || captions || inPhoto ? "mt-2.5" : ""}`}>
+        <div className={`flex gap-2 ${recipe || memory.body || captions || inPhoto ? "mt-2.5" : ""}`}>
           {memory.photos.slice(0, 4).map((photo) => (
             <img
               key={photo.id}
