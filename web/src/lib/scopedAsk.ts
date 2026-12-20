@@ -49,8 +49,17 @@ export class ScopedAskRequest {
     publish({ question, status: "loading" });
     try {
       const response = await askRecallQuestion(question, { ...options, signal: controller.signal });
+      // Older servers can return citations after all their matching results have disappeared.
+      if (response.usedIds.length && !response.results.some((memory) => response.usedIds.includes(memory.id))) {
+        publish({ question, status: "changed" });
+        return;
+      }
       publish({ question, status: "done", response });
     } catch (error) {
+      if (error instanceof ApiError && error.status === 409 && error.code === "ask_sources_changed") {
+        publish({ question, status: "changed" });
+        return;
+      }
       const unsupported = options.scope !== undefined && error instanceof ApiError && [404, 405].includes(error.status);
       publish({ question, status: "error", message: unsupported
         ? "This server doesn't support filtered questions. Use search, or clear the filters before asking again."

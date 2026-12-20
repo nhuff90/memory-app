@@ -49,13 +49,22 @@ export function RecallTab({
   const scopeLabel = askScopeLabel(filters);
   const blocker = recallAskBlocker(me, scope);
   const [asked, setAsked] = useState<ScopedAnswer | null>(null);
-  const [asking] = useState(() => new ScopedAskRequest(setAsked));
+  const [resetKey, setResetKey] = useState(0);
+  const [asking] = useState(() => new ScopedAskRequest((next) => {
+    setAsked(next);
+    // A different tab may have changed both the search and the list behind it. Drop stale
+    // rows immediately, without changing the question or submitting it again.
+    if (next?.state.status === "changed" || (next?.state.status === "done" && !next.state.response.results.length)) {
+      setResetKey((key) => key + 1);
+    }
+  }));
   // Raw query/display spelling also invalidate: even an edit that normalizes identically starts afresh.
   const contextKey = JSON.stringify([
     recallContextKey({ ...filters, question: query, archived: showOutdated, refreshKey }), query, keyword, blocker,
   ]);
-  const search = useSearch(query, { archived: showOutdated, refreshKey, category, pinned, keyword });
-  const recent = useRecent({ archived: showOutdated, refreshKey, category, pinned, keyword });
+  const browse = { archived: showOutdated, refreshKey, resetKey, category, pinned, keyword };
+  const search = useSearch(query, browse);
+  const recent = useRecent(browse);
   useLayoutEffect(() => {
     asking.enter(contextKey);
     return () => asking.invalidate();

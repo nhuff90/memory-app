@@ -115,6 +115,34 @@ describe("scoped Ask request ownership", () => {
     expect(view.visible()).toBeNull();
   });
 
+  it.each(["conflict", "missing source"])("withholds a stale answer (%s), keeps filters and retries only on demand", async (kind) => {
+    const calls = fakeRequests();
+    const view = setup();
+    view.enter({ selected: "pinned" });
+    const pending = view.submit();
+    calls[0]!.reply.resolve(kind === "conflict"
+      ? json({ error: "ask_sources_changed", message: "Changed" }, 409)
+      : json({ ...response("Old answer"), results: [] }));
+    await pending;
+    expect(view.visible()?.state).toEqual({ status: "changed", question: "How much stock?" });
+    const html = renderToStaticMarkup(createElement(AnswerCard, {
+      state: view.visible()!.state, scopeLabel: view.label(), onRetry: () => {},
+    }));
+    expect(html).toContain("A note changed");
+    expect(html).toContain("Ask again");
+    expect(html).not.toContain("Old answer");
+    expect(html).not.toContain("highlighted below");
+    expect(calls).toHaveLength(1);
+    const retry = view.submit();
+    expect(calls[1]!.path).toBe("/api/ask/scoped");
+    expect(JSON.parse(calls[1]!.init.body as string)).toMatchObject({
+      question: "How much stock?", scope: { keyword: "Recipe", pinned: true },
+    });
+    calls[1]!.reply.resolve(json(response("3 cups")));
+    await retry;
+    expect(view.visible()?.state).toMatchObject({ status: "done", response: { answer: "3 cups" } });
+  });
+
   it("ignores a late failure after a new success and ignores replies after unmount", async () => {
     const calls = fakeRequests();
     const view = setup();
@@ -290,6 +318,11 @@ describe("scope presentation", () => {
     }));
     expect(done).toContain("From the note highlighted below.");
     expect(done).toContain("4 cups");
+    const limited = renderToStaticMarkup(createElement(AnswerCard, {
+      state: { question: "Stock?", status: "done", response: { ...response("4 cups"), usedIds: [1, 2] } },
+      scopeLabel: "Current memories", onRetry: () => {},
+    }));
+    expect(limited).toContain("From the note highlighted below.");
   });
 
   it.each(["I can't help with that one.", "An answer without citations"])("preserves uncited server text: %s", (answer) => {

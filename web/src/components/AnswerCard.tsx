@@ -3,6 +3,7 @@ import { SparkIcon } from "./icons";
 
 export type AnswerState =
   | { question: string; status: "loading" }
+  | { question: string; status: "changed" }
   | { question: string; status: "done"; response: AskResponse }
   | { question: string; status: "error"; message: string };
 
@@ -12,7 +13,8 @@ export function AnswerCard({ state, scopeLabel, onRetry, onClearFilters }: {
   onRetry: () => void;
   onClearFilters?: () => void;
 }) {
-  const used = state.status === "done" ? state.response.usedIds.length : 0;
+  const used = state.status === "done"
+    ? state.response.results.filter((memory) => state.response.usedIds.includes(memory.id)).length : 0;
   return (
     <div
       className="mt-3 rounded-2xl bg-indigo-50 p-4 ring-1 ring-indigo-100 dark:bg-indigo-950/40 dark:ring-indigo-900/60"
@@ -50,6 +52,15 @@ export function AnswerCard({ state, scopeLabel, onRetry, onClearFilters }: {
             </div>
           )}
         </>
+      )}
+      {state.status === "changed" && (
+        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
+          <p className="text-[15px]">A note changed while you were waiting.</p>
+          <button type="button" onClick={onRetry}
+            className="min-h-11 rounded-full bg-indigo-700 px-4 font-semibold text-white hover:bg-indigo-800 focus-visible:outline-2 focus-visible:outline-indigo-500 dark:bg-indigo-600">
+            Ask again
+          </button>
+        </div>
       )}
       {state.status === "error" && (
         <div className="mt-1.5 flex items-center justify-between gap-3">

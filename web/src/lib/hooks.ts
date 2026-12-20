@@ -8,6 +8,7 @@ import { RecallRequestScope } from "./intelligentRecall";
 export function useRecent({
   archived,
   refreshKey,
+  resetKey = 0,
   limit = 30,
   category = null,
   photos = false,
@@ -16,6 +17,8 @@ export function useRecent({
 }: {
   archived: boolean;
   refreshKey: number;
+  /** Unlike a normal refresh, a reset hides the previous rows while reloading. */
+  resetKey?: number;
   limit?: number;
   category?: Category | null;
   photos?: boolean;
@@ -27,7 +30,7 @@ export function useRecent({
   const [cursor, setCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const scope = JSON.stringify([archived, category, photos, pinned, keyword]);
+  const scope = JSON.stringify([archived, category, photos, pinned, keyword, resetKey]);
   const [listedScope, setListedScope] = useState<string | null>(null);
   const loadedScope = useRef<string | null>(null);
   const requests = useRef(new RecallRequestScope());
@@ -104,10 +107,12 @@ const IDLE: SearchState = { results: [], query: "", loading: false, error: null 
 /** Searches as the user types, cancelling outdated requests so results never arrive out of order. */
 export function useSearch(
   query: string,
-  { archived = false, strict = false, refreshKey = 0, delay = 120, limit, category = null, pinned = false, keyword = null }: {
+  { archived = false, strict = false, refreshKey = 0, resetKey = 0, delay = 120, limit, category = null, pinned = false, keyword = null }: {
     archived?: boolean;
     strict?: boolean;
     refreshKey?: number;
+    /** Unlike a normal refresh, a reset hides the previous rows while reloading. */
+    resetKey?: number;
     delay?: number;
     limit?: number;
     category?: Category | null;
@@ -116,7 +121,7 @@ export function useSearch(
   } = {},
 ): SearchState {
   const trimmed = query.trim();
-  const scope = JSON.stringify([trimmed, archived, strict, limit, category, pinned, keyword]);
+  const scope = JSON.stringify([trimmed, archived, strict, limit, category, pinned, keyword, resetKey]);
   const [state, setState] = useState<SearchState & { scope: string }>({ ...IDLE, scope: "" });
   const requests = useRef(new RecallRequestScope());
 

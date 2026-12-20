@@ -6,6 +6,7 @@ import type { AskResponse, Memory, Photo } from "../../shared/types.js";
 import { aiFailure, type LlmClient, type UsageLog } from "./ai.js";
 import { HttpError } from "./errors.js";
 import type { MemoryStore } from "./memories.js";
+import { withRecipePreviews } from "./recipePreviews.js";
 import type { SearchIndex } from "./search.js";
 
 export const NOTHING_FOUND = "I don't have anything about that.";
@@ -19,7 +20,7 @@ const MAX_RESULTS = 20;
 const MAX_PHOTO_TEXT = 1500;
 
 export interface AskOptions {
-  /** Internal opt-in; authenticated web routes will opt in separately. Shortcuts remain note-only. */
+  /** Web sessions use saved corrections and return verified previews. Shortcuts remain note-only. */
   cardAware?: boolean;
   /** Missing means all current memories. Selectors intersect. */
   scope?: AskScope;
@@ -165,12 +166,13 @@ export class AskService {
     if (notes.length === 0) return { answer: NOTHING_FOUND, usedIds: [], results: [] };
     notes.sort((a, b) => b.createdAt - a.createdAt);
     const hasCorrections = notes.some((memory) => isEditedRecipe(recipes?.get(memory.id)));
+    const evidence = formatNotes(notes, timeZone, recipes);
 
     let result;
     try {
       result = await llm.complete({
         system: systemPrompt(now(), timeZone) + (hasCorrections ? `\n${EDITED_RECIPE_RULES}` : ""),
-        content: `Question: ${question}\n\nNotes, newest first:\n${formatNotes(notes, timeZone, recipes)}`,
+        content: `Question: ${question}\n\nNotes, newest first:\n${evidence}`,
         schema: ANSWER_SCHEMA,
         maxTokens: 1024,
       });
@@ -180,7 +182,25 @@ export class AskService {
     }
     usage.record("ask", result);
 
-    if (result.stopReason === "refusal") return { answer: REFUSED, usedIds: [], results: matches.slice(0, MAX_RESULTS) };
+    const finish = (answer: string, usedIds: number[], results: Memory[]) => {
+      if (!cardAware) return { answer, usedIds, results };
+      // A card edit can leave memory.updatedAt unchanged. Check the actual evidence for every
+      // supplied note, even if the model omitted a citation. Never retry a paid request here.
+      return store.db.transaction(() => {
+        const ids = notes.map((memory) => memory.id);
+        const current = store.getMany(ids);
+        const cards = store.smartTags.readyRecipeCards(ids);
+        if (current.length !== notes.length || current.some((memory) => !matchesAskScope(memory, scope))
+          || formatNotes(current, timeZone, cards) !== evidence) {
+          throw new HttpError(409, "ask_sources_changed", "A note changed while you were waiting. Ask again for the latest answer.");
+        }
+        // Keep citation order and build previews from that same verified snapshot.
+        const byId = new Map(current.map((memory) => [memory.id, memory]));
+        const sources = results.map((memory) => byId.get(memory.id)!);
+        return { answer, usedIds, results: withRecipePreviews(sources, cards, question) };
+      })();
+    };
+    if (result.stopReason === "refusal") return finish(REFUSED, [], matches.slice(0, MAX_RESULTS));
     const parsed = answerShape.safeParse(result.json);
     if (!parsed.success || !parsed.data.answer.trim()) {
       this.deps.log(`Ask got an unusable reply (stop reason: ${result.stopReason})`);
@@ -191,6 +211,6 @@ export class AskService {
     const usedIds = [...new Set(parsed.data.used_ids)].filter((id) => sent.has(id));
     const used = usedIds.map((id) => sent.get(id)!);
     const rest = matches.filter((memory) => !usedIds.includes(memory.id));
-    return { answer: parsed.data.answer.trim(), usedIds, results: [...used, ...rest].slice(0, MAX_RESULTS) };
+    return finish(parsed.data.answer.trim(), usedIds, [...used, ...rest].slice(0, MAX_RESULTS));
   }
 }

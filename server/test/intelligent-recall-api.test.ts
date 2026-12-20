@@ -274,7 +274,7 @@ describe("signed-in intelligent recall handlers", () => {
     expect(ids(result.results)).toEqual([memory.id]);
   });
 
-  it("builds Ask previews from saved state after a provider delay without changing citation order", async () => {
+  it.each(["/api/ask", "/api/ask/scoped"])("withholds an answer after a recipe-only change during %s and preserves citation order on retry", async (path) => {
     const { api, llm, kick } = await setup();
     const first = await recipe();
     const second = await recipe();
@@ -285,12 +285,65 @@ describe("signed-in intelligent recall handlers", () => {
         { ...EDIT, title: "Newest card", ingredients: ["3 cups stock"] })).toBe(true);
       return result;
     });
-    llm.reply({ json: { answer: "Fixture.", used_ids: [second.id, first.id] } });
-    const result = await json<AskResponse>(await api.postJson("/api/ask/scoped", { question: "stock", scope: { keyword: "Dinner" } }));
+    const body = { question: "stock", ...(path.endsWith("/scoped") ? { scope: { keyword: "Dinner" } } : {}) };
+    llm.reply({ json: { answer: "Use 4 cups.", used_ids: [second.id, first.id] } });
+    const conflict = await api.postJson(path, body);
+    expect(conflict.headers.get("cache-control")).toBe("no-store");
+    expect(await json(conflict, 409)).toEqual({ error: "ask_sources_changed", message: expect.any(String) });
+    expect(llm.requests).toHaveLength(1);
+    expect(llm.lastContent).not.toContain("3 cups stock");
+    expect(ctx.store.require(first.id).updatedAt).toBe(first.updatedAt);
+    expect(ctx.db.prepare("SELECT kind FROM ai_usage").all()).toEqual([{ kind: "ask" }]);
+    llm.reply({ json: { answer: "Four and three cups.", used_ids: [second.id, first.id] } });
+    const result = await json<AskResponse>(await api.postJson(path, body));
+    expect(llm.lastContent).toContain("3 cups stock");
     expect(ids(result.results)).toEqual([second.id, first.id]);
     expect(result.usedIds).toEqual([second.id, first.id]);
     expect(result.results[1]?.recipePreview).toMatchObject({ title: "Newest card", excerpt: "3 cups stock" });
     expect(result.results.map(withoutPreview)).toEqual([second, first]);
     expect(kick).not.toHaveBeenCalled();
+  });
+
+  it.each(["unpin", "archive", "delete", "remove keyword", "change category"])(
+    "discards the whole response when a note leaves the filters during Ask (%s)", async (change) => {
+      const { api, llm } = await setup();
+      const source = await recipe();
+      await ctx.store.update(source.id, { pinned: true, category: "hobbies" });
+      const complete = llm.complete.bind(llm);
+      vi.spyOn(llm, "complete").mockImplementationOnce(async (request) => {
+        const result = await complete(request);
+        if (change === "unpin") await ctx.store.update(source.id, { pinned: false });
+        if (change === "archive") await ctx.store.update(source.id, { archived: true });
+        if (change === "delete") await ctx.store.delete(source.id);
+        if (change === "remove keyword") await ctx.store.update(source.id, { customKeywords: ["Recipe"] });
+        if (change === "change category") await ctx.store.update(source.id, { category: "work" });
+        return result;
+      });
+      llm.reply({ json: { answer: "Use 4 cups.", used_ids: [source.id] } });
+      const ask = () => api.postJson("/api/ask/scoped", {
+        question: "How much stock?", scope: { keyword: "Dinner", pinned: true, category: "hobbies" },
+      });
+      expect(await json(await ask(), 409)).toEqual({ error: "ask_sources_changed", message: expect.any(String) });
+      expect(await json(await ask())).toEqual({ answer: NOTHING_FOUND, message: NOTHING_FOUND, usedIds: [], results: [] });
+      expect(llm.requests).toHaveLength(1);
+    },
+  );
+
+  it("checks uncited evidence, but ignores edits outside the supplied notes", async () => {
+    const { api, llm } = await setup();
+    const { memory } = await ctx.store.create({ body: "Use 4 cups.", customKeywords: ["Dinner"] });
+    const { memory: outside } = await ctx.store.create({ body: "spare keys" });
+    const complete = llm.complete.bind(llm);
+    const ask = () => api.postJson("/api/ask/scoped", { question: "stock", scope: { keyword: "Dinner" } });
+    const changeDuringAsk = (id: number) => vi.spyOn(llm, "complete").mockImplementationOnce(async (request) => {
+      const result = await complete(request);
+      await ctx.store.update(id, { body: "New text" });
+      return result;
+    });
+    changeDuringAsk(outside.id);
+    expect((await ask()).status).toBe(200);
+    changeDuringAsk(memory.id);
+    expect(await json(await ask(), 409)).toMatchObject({ error: "ask_sources_changed" });
+    expect(llm.requests).toHaveLength(2);
   });
 });

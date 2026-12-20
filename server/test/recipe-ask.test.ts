@@ -74,7 +74,8 @@ describe("opt-in recipe Ask evidence", () => {
     for (const removed of ["6 cups", "2 carrots", "Finish with cream", "Freeze leftovers", "Broth:", "request_id", "source_digest", "ingredientHeadings"]) {
       expect(llm.lastContent).not.toContain(removed);
     }
-    expect(bulk).toHaveBeenCalledExactlyOnceWith([memory.id]);
+    // One bounded read for the prompt and one for the final evidence check and preview.
+    expect(bulk.mock.calls).toEqual([[[memory.id]], [[memory.id]]]);
     expect(single).not.toHaveBeenCalled();
     expect(request).not.toHaveBeenCalled();
     expect(llm.requests).toHaveLength(1);
@@ -86,7 +87,7 @@ describe("opt-in recipe Ask evidence", () => {
     expect(jobs()).toEqual(beforeJobs);
     expect(ctx.store.require(memory.id)).toEqual(original);
     expect(result.usedIds).toEqual([memory.id]);
-    expect(result.results).toEqual([original]);
+    expect(result.results).toEqual([{ ...original, recipePreview: expect.objectContaining({ edited: true, excerpt: "4 cups stock" }) }]);
     expect(exportSnapshot(ctx.store)).toEqual(snapshot);
   });
 
@@ -173,7 +174,7 @@ describe("opt-in recipe Ask evidence", () => {
     llm.reply({ json: { answer: "fixture answer", used_ids: [outside.id, memory.id, memory.id, 999999] } });
     const result = await ask.ask("fennel", "UTC", { cardAware: true,
       scope: { keyword: " Dinner ", category: "hobbies", pinned: true } });
-    expect(bulk).toHaveBeenCalledExactlyOnceWith([memory.id]);
+    expect(bulk.mock.calls).toEqual([[[memory.id]], [[memory.id]]]);
     expect(promptIds(llm)).toEqual([memory.id]);
     expect(llm.lastContent).toContain("1 fennel bulb");
     expect(llm.lastContent).toContain("4 cups stock");
@@ -224,7 +225,7 @@ describe("opt-in recipe Ask evidence", () => {
       await ask.ask("fennel", "UTC", aware);
       expect(llm.lastContent).toContain("4 cups stock");
     } else {
-      expect(bulk).toHaveBeenCalledExactlyOnceWith([memory.id]);
+      expect(bulk.mock.calls).toEqual([[[memory.id]], [[memory.id]]]);
       expect(llm.lastContent).not.toContain("1 fennel bulb");
       if (change === "second edit") {
         expect(llm.lastContent).toContain("3 cups stock");
